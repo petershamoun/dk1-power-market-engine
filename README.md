@@ -70,11 +70,13 @@ uv run dk1 --data-dir /path/to/data status
 
 `--incremental` is the short routine update. For settlement it looks back 21 local days and stops before the current local date. For day-ahead prices and hourly forecasts it looks back 3 local days and includes the next delivery day. `--revision-months` is only for settlement. It is the longer re-pull, defaulting to six calendar months, and it is not the same operation as `--incremental`.
 
-`Elspotprices` is discontinued. After a window has been promoted, a repeat request does not download it again unless `--force` is set. `--incremental` on Elspotprices makes no request.
+`Elspotprices` is discontinued. A repeat request is skipped only when every required UTC hour in the Danish-local window is already in the analytical table, or when the window has no required hour because it is outside the verified DK1 lifetime. One stored hour does not make a day complete. `--force` downloads the window again. `--incremental` on Elspotprices makes no request.
 
-`transform`, `validate`, `status`, and `rebuild` read the local warehouse. They do not call the API. `inspect` and `ingest` do.
+A finished download that is missing a required historical interval is status `partial` and exit code 5. The valid rows are still promoted, with their batch id and retrieval time. It is not marked complete. A window inside the settlement publication delay, a future unpublished delivery period, and a window outside the verified dataset lifetime exit 0. `dk1 validate` still returns exit code 1 when a blocking error is present. Warnings do not fail validation.
 
-Failures return a non-zero exit code. A rate limit, a retry budget that cannot honour `Retry-After`, or a broken page is an incomplete ingestion, not an empty dataset and not a successful load.
+`transform`, `validate`, `status`, and `rebuild` read the local warehouse. They do not call the API. `inspect` and `ingest` do. `status` reports derived prices and settlement diagnostics as `missing`, `current`, or `stale`. `transform` is what makes them current again after a source revision. A failed ingest that does not change the analytical tables does not make them stale.
+
+Failures return a non-zero exit code. A rate limit, a retry budget that cannot honour `Retry-After`, or a broken page is an incomplete ingestion, not an empty dataset and not a successful load. Records already retrieved on earlier pages of that call are kept in an incomplete raw snapshot and are not promoted. Exit code 4 is a permanent HTTP error, invalid JSON, or a schema rejection. Exit code 3 is an incomplete request. Exit code 1 is a transient failure or a promotion that did not commit. Exit code 2 is a usage error. `validate` and `rebuild` use exit code 1 when a blocking data-quality error is present.
 
 Useful environment variables:
 
@@ -96,9 +98,11 @@ data/processed/settlement_accounting.parquet
 data/warehouse/dk1.duckdb
 ```
 
-Raw snapshots keep the source column names, original values, nulls, and original timestamp strings. The manifest records the retrieval time in UTC, the request, the batch id, and a hash of the metadata document. A later download is a new batch. `retrieved_at` is when this program stored the response. It is not when Energinet first published the hour.
+Raw snapshots keep the source column names, original values, nulls, and original timestamp strings. The manifest records the retrieval time in UTC, the request, the batch id, a hash of the metadata document, and whether promotion succeeded. The metadata response itself is `metadata.json` when it was retrieved. A batch id is not reused to replace `observations.parquet`. A later download is a new batch. `retrieved_at` is when this program stored the response. It is not when Energinet first published the hour. The parquet write and the DuckDB commit are separate: a crash between them leaves a `pending` snapshot, and `dk1 rebuild` can apply it. A snapshot whose promotion failed is left on disk and is not applied.
 
-DuckDB holds the latest successful retrieval for each source key, plus derived prices and quality issues. `dk1 rebuild` deletes and refills those analytical tables from complete raw snapshots, then reruns the local transform and validation. Incomplete snapshots stay on disk and are not promoted.
+DuckDB holds the latest promoted retrieval for each analytical key, plus derived prices and quality issues. For day-ahead prices that key is the UTC instant and the price area. `2024-06-15T00:00:00` and `2024-06-15T00:00:00Z` are the same instant. The published `TimeDK` stays in the raw snapshot and in the row, and a contradictory local timestamp does not create a second analytical row. `dk1 rebuild` refills the analytical tables from `complete` and `partial` snapshots that are pending or promoted, and it records each snapshot's requested Danish-local window so validation can still see an entirely missing boundary day. Incomplete snapshots and failed promotions stay on disk and are not promoted. Raw snapshots are not deleted.
+
+A `dk1.duckdb` file created before `coverage_status` was stored cannot be altered in place. Move `data/warehouse/dk1.duckdb` aside, leave `data/raw/` untouched, and run `dk1 rebuild`. That creates a new warehouse from the snapshots. The command refuses the old file and does not delete raw data.
 
 Downloaded files, the database, caches, and `.venv` are gitignored. The `.gitkeep` files in `data/` are the only data paths that belong in Git.
 
@@ -107,11 +111,14 @@ Downloaded files, the database, caches, and `.venv` are gitignored. The `.gitkee
 Ordinary tests use synthetic fixtures and mocked HTTP. They do not need a network connection. The synthetic fixtures are labelled and are not Energinet observations.
 
 ```bash
-uv run pytest -q
-uv run ruff check .
-uv run ruff format --check .
+uv sync --locked --all-groups
+uv run --locked pytest -q
+uv run --locked ruff check .
+uv run --locked ruff format --check .
 git diff --check
 ```
+
+GitHub Actions runs those four `uv` commands on Python 3.12. The workflow does not call the Energinet API. Branch protection is unchanged.
 
 ## Source limitations
 
@@ -128,6 +135,6 @@ The economic limits from the Phase 1A audit still apply. In particular:
 
 ## Reproducibility
 
-A new machine needs Python 3.12, uv, and this repository. `uv sync --all-groups` installs the locked dependencies. The warehouse can be rebuilt from the raw snapshots already on disk with `uv run dk1 rebuild`. Creating those snapshots requires the Energinet API and an explicit `dk1 ingest` command. Nothing is downloaded at import or at process start.
+A new machine needs Python 3.12, uv, and this repository. `uv sync --locked --all-groups` installs the locked dependencies. The warehouse can be rebuilt from the raw snapshots already on disk with `uv run dk1 rebuild`. Creating those snapshots requires the Energinet API and an explicit `dk1 ingest` command. Nothing is downloaded at import or at process start.
 
 Details of the pipeline are in `docs/architecture.md`. Field definitions are in `docs/data_dictionary.md`. The audit is `docs/data_source_audit.md`. Implementation choices made after that audit are appended in `docs/decision_log.md`.

@@ -24,7 +24,11 @@ from dk1_power.data.quality import run_validation
 from dk1_power.data.schemas import DATASETS
 from dk1_power.data.storage import Warehouse
 from dk1_power.data.timestamps import COPENHAGEN
-from dk1_power.data.transforms import run_transform
+from dk1_power.data.transforms import analytical_freshness, run_transform
+
+# Blocking data-quality errors. Warnings and informational issues stay on stdout
+# and do not change this code.
+BLOCKING_VALIDATION_EXIT = 1
 
 _DATE_HELP = (
     "Danish local calendar day (YYYY-MM-DD, Europe/Copenhagen). "
@@ -70,7 +74,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     ingest = sub.add_parser(
         "ingest",
-        help="Download a bounded Danish-local window into the raw store and warehouse.",
+        help=(
+            "Download a bounded Danish-local window into the raw store and warehouse. "
+            "Exit 0 when required coverage is complete or nothing was required. "
+            "Exit 5 when required historical intervals are missing; valid rows stay promoted "
+            "with status partial. Publication delays and periods outside the verified lifetime "
+            "are not failures. Exit 4 is permanent HTTP, JSON, or schema. Exit 3 is incomplete. "
+            "Exit 1 is transient failure or a promotion that did not commit."
+        ),
     )
     ingest.add_argument("--dataset", required=True, choices=tuple(DATASETS))
     ingest.add_argument("--start", type=_parse_date, help=_DATE_HELP)
@@ -116,7 +127,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     transform.set_defaults(func=cmd_transform)
 
-    validate = sub.add_parser("validate", help="Run local data-quality checks. No network.")
+    validate = sub.add_parser(
+        "validate",
+        help=(
+            "Run local data-quality checks. No network. "
+            "Exit 0 when every issue is a warning or informational. "
+            "Exit 1 when a blocking error is present."
+        ),
+    )
     validate.set_defaults(func=cmd_validate)
 
     status = sub.add_parser("status", help="Print warehouse counts and recent runs. No network.")
@@ -124,7 +142,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     rebuild = sub.add_parser(
         "rebuild",
-        help="Rebuild analytical tables from complete local raw snapshots, then transform and validate.",
+        help=(
+            "Rebuild analytical tables from local raw snapshots, restore coverage windows "
+            "from those manifests, then transform and validate. Does not delete raw snapshots. "
+            "A warehouse file from the previous schema must be moved aside first."
+        ),
     )
     rebuild.add_argument("--dataset", choices=tuple(DATASETS), help="Rebuild one dataset. Default: all.")
     rebuild.add_argument("--accounting-tolerance", type=float, default=None)
@@ -142,7 +164,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             f"/dataset/{spec.name}",
             {
                 "filter": '{"PriceArea":["DK1"]}',
-                "sort": f"{spec.sort} DESC",
+                "sort": f"{spec.utc_field} desc",
                 "limit": 5,
                 "offset": 0,
             },
@@ -235,6 +257,11 @@ def cmd_validate(args: argparse.Namespace) -> int:
     kinds = Counter(issue.issue_type for issue in issues)
     for name, count in sorted(kinds.items()):
         print(f"type.{name}: {count}")
+    blocking = counts.get("error", 0)
+    print(f"blocking_errors: {blocking}")
+    if blocking:
+        print("validate: blocking errors are present", file=sys.stderr)
+        return BLOCKING_VALIDATION_EXIT
     return 0
 
 
@@ -245,11 +272,14 @@ def cmd_status(args: argparse.Namespace) -> int:
         runs = warehouse.recent_runs(5)
         prices = warehouse.fetch_all("price_hour_eur")
         settlement = warehouse.fetch_all("settlement_hour")
+        freshness = analytical_freshness(warehouse)
     print(f"data_dir: {settings.data_dir}")
     print(f"warehouse: {settings.warehouse_path}")
     print("network: not used")
     for name, count in counts.items():
         print(f"table.{name}: {count}")
+    for name, state in sorted(freshness.items()):
+        print(f"derived.{name}: {state}")
     completeness = Counter(row.get("completeness") for row in prices)
     for name, count in sorted(completeness.items()):
         print(f"price_completeness.{name}: {count}")
@@ -276,9 +306,12 @@ def cmd_rebuild(args: argparse.Namespace) -> int:
             print(f"rebuilt {name}: {count}")
         counts = run_transform(warehouse, settings, built_at=datetime.now(UTC))
         issues = run_validation(warehouse, detected_at=datetime.now(UTC))
+    blocking = sum(1 for issue in issues if issue.severity == "error")
     print("rebuild: complete")
     print("network: not used")
-    print(json.dumps({"transform": counts, "quality_issues": len(issues)}, sort_keys=True))
+    print(json.dumps({"transform": counts, "quality_issues": len(issues), "blocking_errors": blocking}, sort_keys=True))
+    if blocking:
+        return BLOCKING_VALIDATION_EXIT
     return 0
 
 
@@ -350,7 +383,7 @@ def _parse_date(value: str) -> date:
 
 def _format_summary(summary: object) -> str:
     payload = summary.model_dump(mode="json")  # type: ignore[attr-defined]
-    lines = [f"{key}: {payload[key]}" for key in payload if key != "exit_code"]
+    lines = [f"{key}: {payload[key]}" for key in payload]
     return "\n".join(lines)
 
 

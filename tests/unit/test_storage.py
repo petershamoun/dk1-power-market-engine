@@ -184,6 +184,69 @@ def test_failed_promote_does_not_replace_existing_row(settings: Settings) -> Non
     assert rows[0]["spot_price_eur"] == 10.0
 
 
+def test_promote_rejects_two_spellings_of_one_utc_instant(settings: Settings) -> None:
+    spec = spec_for("Elspotprices")
+    plain = elspot_record(INSTANT, 10.0)
+    zulu = elspot_record(INSTANT, 11.0)
+    zulu["HourUTC"] = "2024-06-15T10:00:00Z"
+    with Warehouse(settings) as warehouse:
+        with pytest.raises(SchemaError, match="analytical UTC key"):
+            warehouse.promote(spec, [plain, zulu], PROVENANCE)
+        assert warehouse.table_counts()["elspot_hour"] == 0
+
+
+def test_rebuild_keeps_one_row_for_equivalent_utc_spellings(settings: Settings) -> None:
+    spec = spec_for("Elspotprices")
+    plain = elspot_record(INSTANT, 10.0)
+    zulu = elspot_record(INSTANT, 99.0)
+    zulu["HourUTC"] = "2024-06-15T10:00:00Z"
+    with Warehouse(settings) as warehouse:
+        for batch_id, record, retrieved in (
+            ("plain", plain, datetime(2026, 12, 7, 12, tzinfo=UTC)),
+            ("zulu", zulu, datetime(2026, 12, 7, 13, tzinfo=UTC)),
+        ):
+            warehouse.write_raw_snapshot(
+                spec,
+                batch_id=batch_id,
+                retrieved_at=retrieved,
+                records=[record],
+                excluded=[],
+                status="complete",
+                metadata_hash="abc",
+                metadata_last_update=None,
+                extra_columns=["synthetic"],
+                local_start=date(2024, 6, 15),
+                local_end_exclusive=date(2024, 6, 16),
+                request={},
+                pages=[],
+                message="equivalent utc spelling",
+                promotion_status="promoted",
+                coverage_status="partial",
+            )
+        assert warehouse.rebuild_dataset(spec.name) == 1
+        rows = warehouse.fetch_all("elspot_hour")
+    assert len(rows) == 1
+    assert rows[0]["spot_price_eur"] == 99.0
+    assert rows[0]["retrieval_batch_id"] == "zulu"
+
+
+def test_previous_schema_is_refused_and_raw_bytes_stay(tmp_path) -> None:
+    import duckdb
+
+    data = tmp_path / "data"
+    settings = Settings(data_dir=data)
+    settings.warehouse_path.parent.mkdir(parents=True)
+    connection = duckdb.connect(str(settings.warehouse_path))
+    connection.execute("CREATE TABLE ingestion_runs (run_id VARCHAR PRIMARY KEY, dataset VARCHAR)")
+    connection.close()
+    raw = settings.raw_dir / "Elspotprices" / "keep" / "observations.parquet"
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(b"raw-snapshot-bytes")
+    with pytest.raises(SchemaError, match="not deleted"):
+        Warehouse(settings)
+    assert raw.read_bytes() == b"raw-snapshot-bytes"
+
+
 def test_forecast_issue_time_is_not_copied_onto_day_ahead(settings: Settings) -> None:
     spec = spec_for("Forecasts_Hour")
     record = forecast_record(INSTANT, "Offshore Wind", day_ahead=100.0, current=50.0)

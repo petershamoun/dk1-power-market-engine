@@ -48,7 +48,13 @@ class IncompleteRequestError(EnerginetError):
 
 
 class PaginationError(Dk1Error):
-    """Pagination stopped before a complete result could be established."""
+    """Pagination stopped before a complete result could be established.
+
+    ``records`` and ``pages`` are what had already been retrieved. ``cause``
+    is the underlying HTTP, JSON, or transport error when the stop was not a
+    pagination-guard failure. Callers use ``cause`` to keep the original
+    exit-code classification.
+    """
 
     def __init__(
         self,
@@ -56,10 +62,12 @@ class PaginationError(Dk1Error):
         *,
         records: list[dict[str, object]] | None = None,
         pages: list[dict[str, int]] | None = None,
+        cause: Exception | None = None,
     ) -> None:
         super().__init__(message)
         self.records = records or []
         self.pages = pages or []
+        self.cause = cause
 
 
 class SchemaError(Dk1Error):
@@ -68,3 +76,19 @@ class SchemaError(Dk1Error):
 
 class IneligibleFeatureError(Dk1Error):
     """A forecast column is not eligible for the proposed pre-gate model."""
+
+
+class SnapshotExistsError(Dk1Error):
+    """A raw batch identifier already has observations. They were not replaced."""
+
+
+class StaleAnalyticalDataError(Dk1Error):
+    """Derived analytical data was not built from the current source tables."""
+
+    def __init__(self, derived_name: str, state: str) -> None:
+        super().__init__(
+            f"Derived analytical data {derived_name!r} is {state}. "
+            "Run dk1 transform before using it. A forecast is not being produced here."
+        )
+        self.derived_name = derived_name
+        self.state = state

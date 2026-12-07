@@ -27,6 +27,7 @@ import httpx
 
 from dk1_power.config import Settings
 from dk1_power.data.errors import (
+    EnerginetError,
     IncompleteRequestError,
     InvalidJsonError,
     PaginationError,
@@ -210,8 +211,16 @@ class EnerginetClient:
             query = dict(params)
             query["limit"] = str(page_limit)
             query["offset"] = str(offset)
-            payload = self.get_json(f"/dataset/{dataset}", query)
-            batch = _records(payload, dataset)
+            try:
+                payload = self.get_json(f"/dataset/{dataset}", query)
+                batch = _records(payload, dataset)
+            except EnerginetError as exc:
+                raise PaginationError(
+                    f"{dataset} pagination stopped at offset {offset}: {exc}",
+                    records=list(records),
+                    pages=[_trace_dict(page) for page in pages],
+                    cause=exc,
+                ) from exc
             # ``total`` is read only so a misleading value is visible in logs.
             reported_total = payload.get("total")
             logger.info(
@@ -231,17 +240,19 @@ class EnerginetClient:
                 return PageBatch(records=records, pages=pages, complete=True)
 
             signature = tuple(_source_key(record, key_fields) for record in batch)
+            preserved = list(records) + list(batch)
+            page_trace = [_trace_dict(page) for page in pages]
             if previous_signature is not None and signature == previous_signature:
                 raise PaginationError(
                     f"{dataset} repeated a page at offset {offset}",
-                    records=records,
-                    pages=[_trace_dict(page) for page in pages],
+                    records=preserved,
+                    pages=page_trace,
                 )
             if signature and all(key in seen for key in signature):
                 raise PaginationError(
                     f"{dataset} pagination made no progress at offset {offset}",
-                    records=records,
-                    pages=[_trace_dict(page) for page in pages],
+                    records=preserved,
+                    pages=page_trace,
                 )
             for record, key in zip(batch, signature, strict=True):
                 canonical = _canonical(record)
@@ -252,13 +263,13 @@ class EnerginetClient:
                 if previous != canonical:
                     raise PaginationError(
                         f"{dataset} returned conflicting values for source key {key}",
-                        records=records,
-                        pages=[_trace_dict(page) for page in pages],
+                        records=preserved,
+                        pages=page_trace,
                     )
                 raise PaginationError(
                     f"{dataset} returned a duplicate source key {key}",
-                    records=records,
-                    pages=[_trace_dict(page) for page in pages],
+                    records=preserved,
+                    pages=page_trace,
                 )
             records.extend(batch)
             previous_signature = signature

@@ -109,6 +109,105 @@ def test_duplicate_key_on_later_page(settings: Settings) -> None:
         paginate(settings, handler, limit=2)
 
 
+def test_forecast_sort_uses_the_complete_source_key() -> None:
+    from dk1_power.data.schemas import DATASETS
+    from tests.fixtures.synthetic import forecast_record
+
+    forecast = DATASETS["Forecasts_Hour"]
+    assert forecast.sort == "HourUTC,PriceArea,ForecastType"
+    assert forecast.sort == ",".join(forecast.key_fields)
+    instant = datetime(2024, 6, 15, 10, tzinfo=UTC)
+    solar = forecast_record(instant, "Solar")
+    offshore = forecast_record(instant, "Offshore Wind")
+    assert solar["HourUTC"] == offshore["HourUTC"]
+    hour_only = (solar["HourUTC"],)
+    assert hour_only == (offshore["HourUTC"],)
+    assert (offshore["HourUTC"], offshore["PriceArea"], offshore["ForecastType"]) < (
+        solar["HourUTC"],
+        solar["PriceArea"],
+        solar["ForecastType"],
+    )
+    for spec in DATASETS.values():
+        assert spec.sort == ",".join(spec.key_fields)
+        assert "desc" not in spec.sort
+
+
+def test_later_page_failure_keeps_the_first_page(settings: Settings) -> None:
+    from dk1_power.data.errors import IncompleteRequestError, InvalidJsonError, PermanentHttpError, TransientHttpError
+
+    first = records(2)
+    cases = [
+        (httpx.Response(400, json={"message": "bad"}), PermanentHttpError),
+        (httpx.Response(500, json={"message": "down"}), TransientHttpError),
+        (httpx.Response(429, content=b"wait", headers={"Retry-After": "1000"}), IncompleteRequestError),
+        (httpx.Response(200, content=b"not-json"), InvalidJsonError),
+        (httpx.ConnectError("connection refused"), TransientHttpError),
+    ]
+    for failure, expected in cases:
+        responses: list[httpx.Response | Exception] = [
+            httpx.Response(200, json={"total": 2, "records": first, "limit": 2})
+        ]
+        if isinstance(failure, Exception):
+            responses.extend([httpx.ConnectError("connection refused") for _ in range(4)])
+        elif failure.status_code == 500:
+            responses.extend([httpx.Response(500, json={"message": "down"}) for _ in range(4)])
+        else:
+            responses.append(failure)
+
+        class Script:
+            def __init__(self, items: list[httpx.Response | Exception]) -> None:
+                self.items = items
+                self.sorts: list[str] = []
+
+            def __call__(self, request: httpx.Request) -> httpx.Response:
+                self.sorts.append(request.url.params.get("sort", ""))
+                item = self.items.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        script = Script(list(responses))
+        client = EnerginetClient(
+            settings,
+            transport=httpx.MockTransport(script),
+            sleeper=lambda _seconds: None,
+            clock=lambda: 0.0,
+        )
+        with client, pytest.raises(PaginationError) as caught:
+            client.paginate(
+                "Elspotprices",
+                params={"sort": "HourUTC,PriceArea"},
+                key_fields=("HourUTC", "PriceArea"),
+                limit=2,
+                max_pages=5,
+            )
+        assert type(caught.value.cause) is expected
+        assert len(caught.value.records) == 2
+        assert caught.value.pages[0]["returned"] == 2
+        assert caught.value.records[0]["HourUTC"] == first[0]["HourUTC"]
+
+
+def test_missing_records_array_keeps_the_first_page(settings: Settings) -> None:
+    from dk1_power.data.errors import ResponseShapeError
+
+    first = records(2)
+
+    class Shape:
+        def __call__(self, request: httpx.Request) -> httpx.Response:
+            offset = int(request.url.params["offset"])
+            limit = int(request.url.params["limit"])
+            if offset == 0:
+                return httpx.Response(200, json={"total": limit, "records": first, "limit": limit})
+            return httpx.Response(200, json={"total": limit, "limit": limit})
+
+    with pytest.raises(PaginationError) as caught:
+        paginate(settings, Shape(), limit=2, max_pages=5)
+    assert type(caught.value.cause) is ResponseShapeError
+    assert len(caught.value.records) == 2
+    assert caught.value.pages[0]["returned"] == 2
+    assert "records" in str(caught.value.cause)
+
+
 def test_maximum_page_guard_is_not_success(settings: Settings) -> None:
     handler = Pages([records(2), records(2, start_hour=2)])
     with pytest.raises(PaginationError, match="maximum page"):

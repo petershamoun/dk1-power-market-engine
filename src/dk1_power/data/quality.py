@@ -19,8 +19,10 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from dk1_power.data.coverage import classify_delivery
 from dk1_power.data.errors import IneligibleFeatureError
 from dk1_power.data.schemas import (
+    DATASETS,
     FORECAST_DAY_AHEAD_SCHEDULE,
     FORECAST_PRE_GATE_ORIGIN,
 )
@@ -194,31 +196,90 @@ def regime_labels(hour_utc: datetime) -> dict[str, str]:
     }
 
 
-def run_validation(warehouse: Warehouse, *, detected_at: datetime) -> list[Issue]:
-    """Recompute the quality report from the local warehouse."""
+def run_validation(
+    warehouse: Warehouse,
+    *,
+    detected_at: datetime,
+    as_of: datetime | None = None,
+) -> list[Issue]:
+    """Recompute the quality report from the local warehouse.
 
+    When ingestion recorded a requested window, missing intervals are judged
+    against that window. Days that were never requested are not reported as
+    missing. Without a recorded window, the check stays inside the local
+    dates that actually contain rows.
+    """
+
+    moment = detected_at if as_of is None else as_of
     issues: list[Issue] = []
-    issues.extend(_settlement_issues(warehouse.fetch_all("settlement_hour")))
+    settlement_rows = warehouse.fetch_all("settlement_hour")
+    settlement_windows = warehouse.recorded_windows("ProductionConsumptionSettlement")
+    issues.extend(
+        _settlement_issues(
+            settlement_rows,
+            include_gaps=not settlement_windows,
+            as_of=moment,
+        )
+    )
+    if settlement_windows:
+        issues.extend(
+            _window_gap_issues(
+                "ProductionConsumptionSettlement",
+                settlement_windows,
+                settlement_rows,
+                utc_column="hour_utc",
+                as_of=moment,
+                price_area=warehouse.settings.price_area,
+            )
+        )
+    elspot_rows = warehouse.fetch_all("elspot_hour")
     issues.extend(
         _timestamp_issues(
             "Elspotprices",
-            warehouse.fetch_all("elspot_hour"),
+            elspot_rows,
             utc_column="hour_utc",
             local_column="hour_dk",
             resolution="hour",
         )
     )
-    issues.extend(_price_gap_issues("Elspotprices", warehouse.fetch_all("elspot_hour"), "hour"))
+    elspot_windows = warehouse.recorded_windows("Elspotprices")
+    if elspot_windows:
+        issues.extend(
+            _window_gap_issues(
+                "Elspotprices",
+                elspot_windows,
+                elspot_rows,
+                utc_column="hour_utc",
+                as_of=moment,
+                price_area=warehouse.settings.price_area,
+            )
+        )
+    else:
+        issues.extend(_price_gap_issues("Elspotprices", elspot_rows, "hour", as_of=moment))
+    dayahead_rows = warehouse.fetch_all("dayahead_quarter")
     issues.extend(
         _timestamp_issues(
             "DayAheadPrices",
-            warehouse.fetch_all("dayahead_quarter"),
+            dayahead_rows,
             utc_column="time_utc",
             local_column="time_dk",
             resolution="quarter",
         )
     )
-    issues.extend(_price_gap_issues("DayAheadPrices", warehouse.fetch_all("dayahead_quarter"), "quarter"))
+    dayahead_windows = warehouse.recorded_windows("DayAheadPrices")
+    if dayahead_windows:
+        issues.extend(
+            _window_gap_issues(
+                "DayAheadPrices",
+                dayahead_windows,
+                dayahead_rows,
+                utc_column="time_utc",
+                as_of=moment,
+                price_area=warehouse.settings.price_area,
+            )
+        )
+    else:
+        issues.extend(_price_gap_issues("DayAheadPrices", dayahead_rows, "quarter", as_of=moment))
     issues.extend(_forecast_issues(warehouse.fetch_all("forecast_hour")))
     issues.extend(_price_hour_issues(warehouse.fetch_all("price_hour_eur")))
     issues.extend(_manifest_schema_issues(warehouse))
@@ -227,7 +288,12 @@ def run_validation(warehouse: Warehouse, *, detected_at: datetime) -> list[Issue
     return issues
 
 
-def _settlement_issues(rows: list[dict[str, Any]]) -> list[Issue]:
+def _settlement_issues(
+    rows: list[dict[str, Any]],
+    *,
+    include_gaps: bool = True,
+    as_of: datetime | None = None,
+) -> list[Issue]:
     issues: list[Issue] = []
     if rows:
         issues.extend(_regime_notes())
@@ -241,7 +307,8 @@ def _settlement_issues(rows: list[dict[str, Any]]) -> list[Issue]:
         )
     )
     issues.extend(_duplicate_issues("ProductionConsumptionSettlement", rows, ("hour_utc", "price_area")))
-    issues.extend(_settlement_gap_issues(rows))
+    if include_gaps:
+        issues.extend(_settlement_gap_issues(rows, as_of=as_of))
     for row in rows:
         hour = ensure_utc(row["hour_utc"])
         area = row.get("price_area")
@@ -766,7 +833,7 @@ def _timestamp_issues(
                 _issue(
                     dataset=dataset,
                     issue_type="invalid_timestamp",
-                    severity="warning",
+                    severity="error",
                     expectation="not_applicable",
                     scope="interval",
                     affected_fields=utc_column,
@@ -783,7 +850,7 @@ def _timestamp_issues(
                 _issue(
                     dataset=dataset,
                     issue_type="invalid_interval_alignment",
-                    severity="warning",
+                    severity="error",
                     expectation="unexpected",
                     scope="interval",
                     affected_fields=utc_column,
@@ -802,7 +869,7 @@ def _timestamp_issues(
                 _issue(
                     dataset=dataset,
                     issue_type="inconsistent_utc_local",
-                    severity="warning",
+                    severity="error",
                     expectation="unexpected",
                     scope="interval",
                     affected_fields=f"{utc_column},{local_column}",
@@ -848,7 +915,7 @@ def _duplicate_issues(
     return issues
 
 
-def _settlement_gap_issues(rows: list[dict[str, Any]]) -> list[Issue]:
+def _settlement_gap_issues(rows: list[dict[str, Any]], *, as_of: datetime | None) -> list[Issue]:
     return _gap_issues(
         "ProductionConsumptionSettlement",
         rows,
@@ -856,11 +923,14 @@ def _settlement_gap_issues(rows: list[dict[str, Any]]) -> list[Issue]:
         step=timedelta(hours=1),
         domain=lambda _instant: True,
         expectation="unexpected",
-        severity="warning",
+        severity="error",
+        as_of=as_of,
     )
 
 
-def _price_gap_issues(dataset: str, rows: list[dict[str, Any]], resolution: str) -> list[Issue]:
+def _price_gap_issues(
+    dataset: str, rows: list[dict[str, Any]], resolution: str, *, as_of: datetime | None
+) -> list[Issue]:
     if resolution == "hour":
         step = timedelta(hours=1)
         column = "hour_utc"
@@ -881,7 +951,8 @@ def _price_gap_issues(dataset: str, rows: list[dict[str, Any]], resolution: str)
         step=step,
         domain=domain,
         expectation="unexpected",
-        severity="warning",
+        severity="error",
+        as_of=as_of,
     )
 
 
@@ -895,6 +966,7 @@ def _gap_issues(
     expectation: str,
     severity: str,
     extra: dict[str, Any] | None = None,
+    as_of: datetime | None = None,
 ) -> list[Issue]:
     if not rows:
         return []
@@ -909,6 +981,22 @@ def _gap_issues(
         for expected in expected_utc_interval_starts(cursor, step):
             if expected in observed or not domain(expected):
                 continue
+            issue_expectation = expectation
+            issue_severity = severity
+            issue_message = (
+                f"A delivery interval inside the observed local-date span is absent. Expectation: {expectation}."
+            )
+            if as_of is not None and expectation == "unexpected":
+                kind = classify_delivery(dataset, expected, as_of)
+                if kind == "outside_lifetime":
+                    continue
+                if kind != "required":
+                    issue_expectation = "expected_unpublished"
+                    issue_severity = "info"
+                    issue_message = (
+                        "A delivery interval inside the observed local-date span is absent. "
+                        f"It is {kind.replace('_', ' ')} and is not an unexpected historical gap."
+                    )
             details = {"local_date": cursor.isoformat()}
             if extra:
                 details.update(extra)
@@ -916,20 +1004,93 @@ def _gap_issues(
                 _issue(
                     dataset=dataset,
                     issue_type="missing_delivery_interval",
-                    severity=severity,
-                    expectation=expectation,
+                    severity=issue_severity,
+                    expectation=issue_expectation,
                     scope="interval",
                     affected_fields=utc_column,
                     delivery_utc=expected,
                     price_area="DK1",
-                    message=(
-                        "A delivery interval inside the observed local-date span is absent. "
-                        f"Expectation: {expectation}."
-                    ),
+                    message=issue_message,
                     details=details,
                 )
             )
         cursor += timedelta(days=1)
+    return issues
+
+
+def _window_gap_issues(
+    dataset: str,
+    windows: list[tuple[date, date]],
+    rows: list[dict[str, Any]],
+    *,
+    utc_column: str,
+    as_of: datetime,
+    price_area: str,
+) -> list[Issue]:
+    """Missing intervals inside requested windows, including empty boundary days."""
+
+    spec = DATASETS[dataset]
+    observed = {
+        ensure_utc(row[utc_column])
+        for row in rows
+        if row.get(utc_column) is not None and str(row.get("price_area")) == price_area
+    }
+    step = timedelta(minutes=spec.step_minutes)
+    required: list[datetime] = []
+    unpublished: list[tuple[datetime, str]] = []
+    seen_required: set[datetime] = set()
+    seen_soft: set[datetime] = set()
+    for start, end in windows:
+        day = start
+        while day < end:
+            for instant in expected_utc_interval_starts(day, step):
+                if instant in observed:
+                    continue
+                kind = classify_delivery(dataset, instant, as_of)
+                if kind == "required" and instant not in seen_required:
+                    seen_required.add(instant)
+                    required.append(instant)
+                elif kind in {"publication_delay", "future_unpublished"} and instant not in seen_soft:
+                    seen_soft.add(instant)
+                    unpublished.append((instant, kind))
+            day += timedelta(days=1)
+    issues: list[Issue] = []
+    for instant in required:
+        issues.append(
+            _issue(
+                dataset=dataset,
+                issue_type="missing_delivery_interval",
+                severity="error",
+                expectation="unexpected",
+                scope="interval",
+                affected_fields=utc_column,
+                delivery_utc=instant,
+                price_area=price_area,
+                message=(
+                    "A required delivery interval in the requested Danish-local window is absent, "
+                    "including when the whole boundary day is missing."
+                ),
+                details={"requirement": "required"},
+            )
+        )
+    for instant, kind in unpublished:
+        issues.append(
+            _issue(
+                dataset=dataset,
+                issue_type="missing_delivery_interval",
+                severity="info",
+                expectation="expected_unpublished",
+                scope="interval",
+                affected_fields=utc_column,
+                delivery_utc=instant,
+                price_area=price_area,
+                message=(
+                    "A delivery interval in the requested window is absent because publication "
+                    f"is not expected yet ({kind.replace('_', ' ')})."
+                ),
+                details={"requirement": kind},
+            )
+        )
     return issues
 
 

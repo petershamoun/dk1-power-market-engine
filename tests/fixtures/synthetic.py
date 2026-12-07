@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from dk1_power.data.schemas import DATASETS, GROSS_CONSUMPTION_ADDENDS, DatasetSpec
+from dk1_power.data.schemas import DATASETS, GROSS_CONSUMPTION_ADDENDS, DatasetSpec, accepted_units
 from dk1_power.data.timestamps import expected_utc_interval_starts, wall_time_in_copenhagen
 
 SYNTHETIC_LABEL = "SYNTHETIC — not an Energinet observation"
@@ -21,11 +21,16 @@ def metadata_payload(
     drop: set[str] | None = None,
     retype: dict[str, str] | None = None,
     extra: str | None = None,
+    resolution: str | None = None,
+    reunit: dict[str, str] | None = None,
+    descriptions: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Metadata shaped like the Energinet document, with the verified columns."""
 
     dropped = drop or set()
     replacements = retype or {}
+    units = reunit or {}
+    described = descriptions or {}
     type_by_kind = {
         "utc": "datetime",
         "local_timestamp": "datetime",
@@ -40,8 +45,10 @@ def metadata_payload(
         column: dict[str, Any] = {
             "dbColumn": field.source,
             "dataType": replacements.get(field.source, type_by_kind[field.kind]),
-            "unit": "",
+            "unit": units.get(field.source, accepted_units(field)[0]),
         }
+        if field.source in described:
+            column["description"] = described[field.source]
         if field.source in spec.key_fields:
             column["primaryKeyIndex"] = spec.key_fields.index(field.source) + 1
         columns.append(column)
@@ -49,7 +56,7 @@ def metadata_payload(
         columns.append({"dbColumn": extra, "dataType": "string", "unit": ""})
     return {
         "datasetName": spec.name,
-        "resolution": spec.resolution,
+        "resolution": spec.resolution if resolution is None else resolution,
         "filterColumn": spec.utc_field,
         "lastMetadataUpdate": "2026-01-08T11:23:36",
         "columns": columns,

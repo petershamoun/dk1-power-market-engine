@@ -189,10 +189,20 @@ def test_permanent_error_and_page_guard_do_not_promote(settings: Settings) -> No
 
 
 def test_validated_elspot_window_is_not_downloaded_again(settings: Settings) -> None:
-    record = elspot_record(datetime(2025, 9, 30, 21, tzinfo=UTC), 92.54)
-    handler = Catalog(ELSPOT, [record])
-    start = date(2025, 9, 30)
-    end = date(2025, 10, 1)
+    """A discontinued window is skipped only after every required hour is stored."""
+
+    from datetime import timedelta
+
+    from dk1_power.data.timestamps import expected_utc_interval_starts
+
+    start = date(2024, 6, 15)
+    end = date(2024, 6, 16)
+    records = [
+        elspot_record(instant, 40.0 + index)
+        for index, instant in enumerate(expected_utc_interval_starts(start, timedelta(hours=1)))
+    ]
+    assert len(records) == 24
+    handler = Catalog(ELSPOT, records)
     with Warehouse(settings) as warehouse, _client(settings, handler) as client:
         first = ingest_dataset(
             settings=settings,
@@ -203,12 +213,15 @@ def test_validated_elspot_window_is_not_downloaded_again(settings: Settings) -> 
             start=start,
             end=end,
         )
+        assert first.status == "success"
+        assert first.coverage_status == "validated"
         assert first.promoted is True
-        assert first.record_count == 1
+        assert first.record_count == 24
+        assert handler.dataset_calls == 3
 
         class Exploding:
             def __call__(self, request: httpx.Request) -> httpx.Response:
-                raise AssertionError("discontinued coverage was downloaded again")
+                raise AssertionError("validated Elspot coverage was downloaded again")
 
         with EnerginetClient(settings, transport=httpx.MockTransport(Exploding())) as client:
             second = ingest_dataset(
@@ -221,5 +234,6 @@ def test_validated_elspot_window_is_not_downloaded_again(settings: Settings) -> 
                 end=end,
             )
         assert second.status == "skipped"
+        assert second.coverage_status == "validated"
         assert second.promoted is False
         assert "not downloaded" in second.message

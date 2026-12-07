@@ -1,13 +1,14 @@
 """Historical, incremental, and revision ingestion.
 
 Requests use complete Danish local calendar days, then keep records whose
-UTC key falls in the matching half-open interval. Elspotprices is not
-downloaded again once the requested window has a successful promoted run,
-unless ``force`` is set. Settlement revisions use a separate, longer window
-from the routine incremental lookback.
+UTC key falls in the matching half-open interval. A discontinued Elspot
+window is skipped only when every required UTC interval in that window is
+already in the analytical table, unless ``force`` is set. A response that
+covers only part of the required grid is not marked complete.
 
-A failed or incomplete retrieval is stored as an incomplete raw snapshot
-when any records were received, and it is not promoted.
+Settlement revisions use a separate, longer window from the routine
+incremental lookback. A failed or incomplete retrieval is stored as an
+incomplete raw snapshot when any records were received, and it is not promoted.
 """
 
 from __future__ import annotations
@@ -21,15 +22,18 @@ from pydantic import BaseModel
 
 from dk1_power.config import Settings
 from dk1_power.data.client import EnerginetClient, PageTrace
+from dk1_power.data.coverage import CoverageAssessment, assess_window
 from dk1_power.data.errors import (
     EnerginetError,
     PaginationError,
     SchemaError,
 )
 from dk1_power.data.metadata import check_metadata, check_records
+from dk1_power.data.metadata import metadata_hash as hash_metadata
 from dk1_power.data.schemas import DatasetSpec
 from dk1_power.data.storage import Provenance, Warehouse
 from dk1_power.data.timestamps import (
+    COPENHAGEN,
     TimestampParseError,
     danish_calendar_window,
     in_half_open,
@@ -39,6 +43,11 @@ from dk1_power.data.timestamps import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+# Finished retrieval whose required historical intervals are absent.
+# Publication delays and intervals outside the verified lifetime stay on exit 0.
+PARTIAL_COVERAGE_EXIT = 5
 
 
 class IngestionSummary(BaseModel):
@@ -53,6 +62,7 @@ class IngestionSummary(BaseModel):
     promoted: bool = False
     message: str = ""
     exit_code: int = 0
+    coverage_status: str = "not_assessed"
 
 
 def plan_window(
@@ -117,31 +127,34 @@ def ingest_dataset(
     force: bool = False,
     run_id: str | None = None,
     batch_id: str | None = None,
+    as_of: datetime | None = None,
 ) -> IngestionSummary:
     if start >= end:
         raise ValueError("local end date must be after local start date")
     started = datetime.now(UTC)
+    moment = as_of if as_of is not None else datetime.now(COPENHAGEN)
     run = run_id or str(uuid.uuid4())
     batch = batch_id or str(uuid.uuid4())
-    if spec.discontinued and not force and _window_covered(warehouse, spec.name, start, end):
-        summary = IngestionSummary(
-            dataset=spec.name,
-            status="skipped",
-            mode=mode,
-            local_start=start,
-            local_end_exclusive=end,
-            message=(
-                "Elspotprices coverage for this Danish-local window is already validated. "
-                "The discontinued dataset was not downloaded again."
-            ),
-            exit_code=0,
-        )
-        _record(warehouse, summary, run, started, batch)
-        return summary
+    if spec.discontinued and not force:
+        existing = _stored_coverage(warehouse, spec, start, end, settings.price_area, moment)
+        if existing.status in {"validated", "expected_unavailable"}:
+            summary = IngestionSummary(
+                dataset=spec.name,
+                status="skipped",
+                mode=mode,
+                local_start=start,
+                local_end_exclusive=end,
+                coverage_status=existing.status,
+                message=_skip_message(existing),
+                exit_code=0,
+            )
+            _record(warehouse, summary, run, started, batch)
+            return summary
 
+    metadata_document: dict[str, Any] | None = None
     try:
-        metadata_payload = client.get_metadata(spec.name)
-        checked = check_metadata(spec, metadata_payload)
+        metadata_document = client.get_metadata(spec.name)
+        checked = check_metadata(spec, metadata_document)
     except (EnerginetError, SchemaError) as exc:
         return _finish_failure(
             warehouse,
@@ -159,6 +172,7 @@ def ingest_dataset(
             metadata_last_update=None,
             extra_columns=[],
             request={},
+            metadata_document=metadata_document,
         )
 
     request_base = {
@@ -206,6 +220,7 @@ def ingest_dataset(
             extra_columns=list(checked.extra_columns),
             request=request_base,
             incomplete=True,
+            metadata_document=metadata_document,
         )
     except EnerginetError as exc:
         return _finish_failure(
@@ -225,11 +240,19 @@ def ingest_dataset(
             extra_columns=list(checked.extra_columns),
             request=request_base,
             incomplete=True,
+            metadata_document=metadata_document,
         )
 
     try:
-        unexpected = check_records(spec, collected, extra_columns=checked.extra_columns)
+        unexpected = check_records(
+            spec,
+            collected,
+            extra_columns=checked.extra_columns,
+            price_area=settings.price_area,
+        )
         kept, excluded = _split_window(spec, collected, start, end)
+        kept = _ordered(spec, kept)
+        excluded = _ordered(spec, excluded)
         _reject_duplicate_keys(spec, kept)
     except (SchemaError, TimestampParseError) as exc:
         return _finish_failure(
@@ -248,24 +271,36 @@ def ingest_dataset(
             metadata_last_update=checked.last_metadata_update,
             extra_columns=list(checked.extra_columns),
             request=request_base,
+            metadata_document=metadata_document,
         )
 
     extra_columns = list(checked.extra_columns) + [name for name in unexpected if name not in checked.extra_columns]
     retrieved_at = datetime.now(UTC)
-    message = f"Promoted {len(kept)} {spec.name} rows for Danish-local [{start.isoformat()}, {end.isoformat()})."
-    if excluded:
-        message += f" Excluded {len(excluded)} rows outside the UTC window."
-    if extra_columns:
-        message += f" Extra columns kept in the raw snapshot: {', '.join(extra_columns)}."
-    if not kept and spec.discontinued:
-        message += " No rows were returned, so coverage was not marked as validated."
+    assessment: CoverageAssessment | None = None
+    if spec.name == "Forecasts_Hour":
+        coverage_status = "not_assessed"
+        retrieval_status = "complete"
+    else:
+        assessment = assess_window(spec, start, end, _instants(spec, kept), as_of=moment)
+        coverage_status = assessment.status
+        retrieval_status = "complete" if assessment.status in {"validated", "expected_unavailable"} else "partial"
+    message = _retrieval_message(
+        spec,
+        start,
+        end,
+        kept_count=len(kept),
+        excluded_count=len(excluded),
+        extra_columns=extra_columns,
+        coverage_status=coverage_status,
+        assessment=assessment,
+    )
     warehouse.write_raw_snapshot(
         spec,
         batch_id=batch,
         retrieved_at=retrieved_at,
         records=kept,
         excluded=excluded,
-        status="complete",
+        status=retrieval_status,
         metadata_hash=checked.metadata_hash,
         metadata_last_update=checked.last_metadata_update,
         extra_columns=extra_columns,
@@ -274,6 +309,9 @@ def ingest_dataset(
         request=request_base,
         pages=pages,
         message=message,
+        promotion_status="pending",
+        coverage_status=coverage_status,
+        metadata_document=metadata_document,
     )
     promoted = False
     try:
@@ -289,23 +327,21 @@ def ingest_dataset(
                 ),
             )
             promoted = True
-    except Exception as exc:
-        warehouse.write_raw_snapshot(
-            spec,
-            batch_id=batch,
-            retrieved_at=retrieved_at,
-            records=kept,
-            excluded=excluded,
-            status="incomplete",
-            metadata_hash=checked.metadata_hash,
-            metadata_last_update=checked.last_metadata_update,
-            extra_columns=extra_columns,
-            local_start=start,
-            local_end_exclusive=end,
-            request=request_base,
-            pages=pages,
-            message=f"Promotion failed: {exc}",
+        warehouse.set_promotion_status(
+            spec.name,
+            batch,
+            "promoted" if promoted else "not_promoted",
         )
+    except Exception as exc:
+        try:
+            warehouse.set_promotion_status(
+                spec.name,
+                batch,
+                "failed",
+                message=f"Promotion failed and the analytical transaction was not committed: {exc}",
+            )
+        except OSError:
+            message += " The promotion flag could not be updated."
         summary = IngestionSummary(
             dataset=spec.name,
             status="failed",
@@ -316,15 +352,26 @@ def ingest_dataset(
             page_count=len(pages),
             batch_id=batch,
             promoted=False,
-            message=f"Promotion failed and the batch was not committed: {exc}",
+            message=(
+                f"Retrieval was stored and promotion failed. The analytical transaction was not committed: {exc}. "
+                "The raw observations were left in place."
+            ),
             exit_code=1,
+            coverage_status=coverage_status,
         )
         _record(warehouse, summary, run, started, batch)
         return summary
 
+    summary_status = "success" if retrieval_status == "complete" else "partial"
+    exit_code = 0 if retrieval_status == "complete" else PARTIAL_COVERAGE_EXIT
+    if exit_code == PARTIAL_COVERAGE_EXIT:
+        message += (
+            f" Exit code {PARTIAL_COVERAGE_EXIT}: required historical intervals are missing. "
+            "Retrieved rows were promoted with partial status."
+        )
     summary = IngestionSummary(
         dataset=spec.name,
-        status="success",
+        status=summary_status,
         mode=mode,
         local_start=start,
         local_end_exclusive=end,
@@ -333,7 +380,8 @@ def ingest_dataset(
         batch_id=batch,
         promoted=promoted,
         message=message,
-        exit_code=0,
+        exit_code=exit_code,
+        coverage_status=coverage_status,
     )
     _record(warehouse, summary, run, started, batch)
     logger.info("ingestion_complete", extra={"dk1_event": summary.model_dump(mode="json")})
@@ -394,19 +442,74 @@ def _reject_duplicate_keys(spec: DatasetSpec, records: list[dict[str, Any]]) -> 
         raise SchemaError(f"{spec.name} has a duplicate source key {key}")
 
 
-def _window_covered(warehouse: Warehouse, dataset: str, start: date, end: date) -> bool:
-    needed: set[date] = set()
-    cursor = start
-    while cursor < end:
-        needed.add(cursor)
-        cursor += timedelta(days=1)
-    covered: set[date] = set()
-    for window_start, window_end in warehouse.successful_windows(dataset):
-        cursor = window_start
-        while cursor < window_end:
-            covered.add(cursor)
-            cursor += timedelta(days=1)
-    return needed <= covered
+def _stored_coverage(
+    warehouse: Warehouse,
+    spec: DatasetSpec,
+    start: date,
+    end: date,
+    price_area: str,
+    as_of: datetime,
+) -> CoverageAssessment:
+    window_start, window_end = local_window_to_utc(start, end)
+    column = "hour_utc" if spec.step_minutes == 60 else "time_utc"
+    observed = warehouse.observed_instants(spec.name, column, price_area, window_start, window_end)
+    return assess_window(spec, start, end, observed, as_of=as_of)
+
+
+def _skip_message(assessment: CoverageAssessment) -> str:
+    if assessment.status == "validated":
+        return (
+            "Elspotprices coverage for this Danish-local window is already validated: "
+            f"all {assessment.required_count} required UTC delivery intervals are in the analytical table. "
+            "The discontinued dataset was not downloaded again."
+        )
+    return (
+        "This Danish-local window has no required Elspotprices delivery intervals. "
+        "Hours before 1999-07-01 local and hours after the DK1 final hour at "
+        "2025-09-30 21:00 UTC are outside the verified lifetime. The dataset was not downloaded."
+    )
+
+
+def _retrieval_message(
+    spec: DatasetSpec,
+    start: date,
+    end: date,
+    *,
+    kept_count: int,
+    excluded_count: int,
+    extra_columns: list[str],
+    coverage_status: str,
+    assessment: CoverageAssessment | None,
+) -> str:
+    message = (
+        f"Retrieved {kept_count} {spec.name} rows for Danish-local [{start.isoformat()}, {end.isoformat()}). "
+        f"Coverage status: {coverage_status}."
+    )
+    if assessment is not None and assessment.missing_required:
+        message += (
+            f" {len(assessment.missing_required)} of {assessment.required_count} required delivery "
+            "intervals are absent. The window was not marked complete."
+        )
+    if assessment is not None and assessment.status == "expected_unavailable":
+        message += " No required delivery interval falls in this window."
+    if assessment is not None and assessment.missing_unpublished:
+        message += (
+            f" {len(assessment.missing_unpublished)} intervals are inside the publication delay "
+            "or are not yet published, so they are not unexpected gaps."
+        )
+    if excluded_count:
+        message += f" Excluded {excluded_count} rows outside the UTC window."
+    if extra_columns:
+        message += f" Extra columns kept in the raw snapshot: {', '.join(extra_columns)}."
+    return message
+
+
+def _instants(spec: DatasetSpec, records: list[dict[str, Any]]) -> set[datetime]:
+    return {parse_source_utc(str(record[spec.utc_field])) for record in records}
+
+
+def _ordered(spec: DatasetSpec, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(records, key=lambda record: tuple(str(record.get(field)) for field in spec.key_fields))
 
 
 def _finish_failure(
@@ -427,19 +530,28 @@ def _finish_failure(
     extra_columns: list[str],
     request: dict[str, Any],
     incomplete: bool = False,
+    metadata_document: dict[str, Any] | None = None,
 ) -> IngestionSummary:
     status, exit_code = _failure_status(exc, incomplete=incomplete)
-    message = f"{spec.name} ingestion {status}: {exc}. The retrieval was not reported as a complete success."
-    if records:
+    detail = exc.cause if isinstance(exc, PaginationError) and exc.cause is not None else exc
+    message = (
+        f"{spec.name} ingestion {status}: {type(detail).__name__}: {detail}. "
+        "The retrieval was not promoted and was not reported as a complete success."
+    )
+    ordered = _ordered(spec, records)
+    stored_hash = metadata_hash
+    if metadata_document is not None and not stored_hash:
+        stored_hash = hash_metadata(metadata_document)
+    if ordered or metadata_document is not None:
         try:
             warehouse.write_raw_snapshot(
                 spec,
                 batch_id=batch_id,
                 retrieved_at=datetime.now(UTC),
-                records=records,
+                records=ordered,
                 excluded=[],
                 status="incomplete",
-                metadata_hash=metadata_hash or "unavailable",
+                metadata_hash=stored_hash or "unavailable",
                 metadata_last_update=metadata_last_update,
                 extra_columns=extra_columns,
                 local_start=start,
@@ -447,6 +559,9 @@ def _finish_failure(
                 request=request,
                 pages=pages,
                 message=message,
+                promotion_status="not_promoted",
+                coverage_status="not_assessed",
+                metadata_document=metadata_document,
             )
         except (TypeError, ValueError, SchemaError) as write_exc:
             message += f" The incomplete raw snapshot could not be written: {write_exc}."
@@ -456,14 +571,14 @@ def _finish_failure(
         mode=mode,
         local_start=start,
         local_end_exclusive=end,
-        record_count=len(records),
+        record_count=len(ordered),
         page_count=len(pages),
-        batch_id=batch_id if records else None,
+        batch_id=batch_id if ordered or metadata_document is not None else None,
         promoted=False,
         message=message,
         exit_code=exit_code,
     )
-    _record(warehouse, summary, run_id, started, batch_id if records else None)
+    _record(warehouse, summary, run_id, started, batch_id if ordered or metadata_document is not None else None)
     logger.warning("ingestion_failed", extra={"dk1_event": summary.model_dump(mode="json")})
     return summary
 
@@ -489,12 +604,14 @@ def _record(
         batch_id=batch_id,
         promoted=summary.promoted,
         message=summary.message,
+        coverage_status=summary.coverage_status,
     )
 
 
 def _failure_status(exc: Exception, *, incomplete: bool) -> tuple[str, int]:
-    name = type(exc).__name__
-    if isinstance(exc, SchemaError) or name in {
+    origin = exc.cause if isinstance(exc, PaginationError) and exc.cause is not None else exc
+    name = type(origin).__name__
+    if isinstance(origin, SchemaError) or name in {
         "PermanentHttpError",
         "InvalidJsonError",
         "ResponseShapeError",
@@ -502,7 +619,7 @@ def _failure_status(exc: Exception, *, incomplete: bool) -> tuple[str, int]:
         return "failed", 4
     if name == "TransientHttpError":
         return "failed", 1
-    if incomplete or name in {"IncompleteRequestError", "PaginationError"}:
+    if name == "IncompleteRequestError" or isinstance(exc, PaginationError) or incomplete:
         return "incomplete", 3
     return "failed", 1
 

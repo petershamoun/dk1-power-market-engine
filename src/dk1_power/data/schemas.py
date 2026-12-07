@@ -126,7 +126,10 @@ SETTLEMENT = DatasetSpec(
     key_fields=("HourUTC", "PriceArea"),
     analytical_keys=("hour_utc", "price_area"),
     fields=_SETTLEMENT_FIELDS,
-    sort="HourUTC",
+    # Documented Energi Data Service sort: comma-separated columns, ascending
+    # unless a column is followed by "desc". The full source key is required
+    # because HourUTC alone does not order a dataset with several rows per hour.
+    sort="HourUTC,PriceArea",
     gross_addends=GROSS_CONSUMPTION_ADDENDS,
 )
 
@@ -145,7 +148,7 @@ ELSPOT = DatasetSpec(
         _number("SpotPriceDKK", "spot_price_dkk"),
         _number("SpotPriceEUR", "spot_price_eur"),
     ),
-    sort="HourUTC",
+    sort="HourUTC,PriceArea",
     discontinued=True,
 )
 
@@ -156,7 +159,10 @@ DAY_AHEAD = DatasetSpec(
     utc_field="TimeUTC",
     local_field="TimeDK",
     key_fields=("TimeUTC", "TimeDK", "PriceArea"),
-    analytical_keys=("time_utc", "time_dk", "price_area"),
+    # Analytical uniqueness is the UTC delivery instant and price area.
+    # TimeDK stays in the row and in the raw source key. A second local
+    # timestamp must not create another analytical row for the same UTC instant.
+    analytical_keys=("time_utc", "price_area"),
     fields=(
         FieldMap("TimeUTC", "time_utc", "utc"),
         FieldMap("TimeDK", "time_dk", "local_timestamp"),
@@ -164,7 +170,7 @@ DAY_AHEAD = DatasetSpec(
         _number("DayAheadPriceEUR", "day_ahead_price_eur"),
         _number("DayAheadPriceDKK", "day_ahead_price_dkk"),
     ),
-    sort="TimeUTC",
+    sort="TimeUTC,TimeDK,PriceArea",
 )
 
 FORECAST = DatasetSpec(
@@ -188,7 +194,7 @@ FORECAST = DatasetSpec(
         FieldMap("TimestampUTC", "timestamp_utc", "issue_timestamp"),
         FieldMap("TimestampDK", "timestamp_dk", "local_timestamp"),
     ),
-    sort="HourUTC",
+    sort="HourUTC,PriceArea,ForecastType",
 )
 
 DATASETS: dict[str, DatasetSpec] = {spec.name: spec for spec in (SETTLEMENT, ELSPOT, DAY_AHEAD, FORECAST)}
@@ -198,6 +204,18 @@ ANALYTICAL_TABLES: dict[str, str] = {
     "Elspotprices": "elspot_hour",
     "DayAheadPrices": "dayahead_quarter",
     "Forecasts_Hour": "forecast_hour",
+}
+
+# Observed Forecasts_Hour labels. The metadata prose says "Onshore wind";
+# the rows returned for DK1 use "Onshore Wind". These are the required identifiers.
+FORECAST_TYPES: tuple[str, ...] = ("Offshore Wind", "Onshore Wind", "Solar")
+
+# Accepted metadata spellings of one native resolution. The parenthetical form
+# is what GET /meta/dataset returned on 7 December 2026. The ISO token is the
+# same duration. A different duration is not converted.
+RESOLUTION_LABELS: dict[str, tuple[str, ...]] = {
+    "PT1H": ("PT1H", "1 hour (PT1H)"),
+    "PT15M": ("PT15M", "15 minutes (PT15M)"),
 }
 
 # ForecastDayAhead is documented as published at 18:00 Europe/Copenhagen on
@@ -215,6 +233,41 @@ class ColumnMeta(BaseModel):
     data_type: str = Field(alias="dataType")
     primary_key_index: int | None = Field(default=None, alias="primaryKeyIndex")
     unit: str | None = None
+    description: str | None = None
+
+
+_EUR_MWH = ("EUR per MWh", "EUR/MWh")
+_DKK_MWH = ("DKK per MWh", "DKK/MWh")
+_MWH = ("MWh",)
+_MWH_PER_HOUR = ("MWh per hour",)
+
+
+def accepted_units(field: FieldMap) -> tuple[str, ...]:
+    """Metadata unit strings that mean the verified unit.
+
+    ``EUR per MWh`` is the string Energinet returned. ``EUR/MWh`` is the same
+    unit written with a slash. ``EUR/kWh`` is a different unit and is absent
+    here, so it is rejected rather than scaled.
+    """
+
+    if field.source in {"SpotPriceEUR", "DayAheadPriceEUR"}:
+        return _EUR_MWH
+    if field.source in {"SpotPriceDKK", "DayAheadPriceDKK"}:
+        return _DKK_MWH
+    if field.source == "ForecastType":
+        return ("text",)
+    if field.source == "LocalPowerSelfConMWh" or (field.kind == "number" and field.source.startswith("Forecast")):
+        return _MWH_PER_HOUR
+    if field.kind == "number":
+        return _MWH
+    return ("",)
+
+
+def accepted_resolution_labels(spec: DatasetSpec) -> tuple[str, ...]:
+    try:
+        return RESOLUTION_LABELS[spec.resolution]
+    except KeyError as exc:
+        raise KeyError(f"{spec.name} has no documented resolution labels for {spec.resolution}") from exc
 
 
 class DatasetMetadata(BaseModel):
