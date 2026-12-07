@@ -152,6 +152,105 @@ Decisions taken from the Phase 1A Energinet audit of 7 December 2026. Evidence i
 - **Consequences.** Raw settlement records are immutable per retrieval. The warehouse attribute is `retrieved_at`, which is not an Energinet column. A corrected loss publication, if Energinet issues one, arrives as a new retrieval and does not erase the 18 November 2026 values already stored. Ordinary tests do not need the live API.
 - **Status.** Accepted
 
+## DEC-016
+
+- **ID.** DEC-016
+- **Date.** 7 December 2026
+- **Decision.** Phase 1B uses one dependency workflow: `uv`, `pyproject.toml`, and `uv.lock`, on Python 3.12. The installed environment is the project virtualenv created by `uv sync --all-groups`.
+- **Evidence.** The Phase 1B scope needs HTTPX, pandas, NumPy, DuckDB, PyArrow, Pydantic, pytest, and Ruff. It does not need StatsForecast, HierarchicalForecast, LightGBM, FastAPI, or a frontend toolchain.
+- **Economic/technical rationale.** A single lockfile makes a fresh environment reproduce the same package versions. Mixing pip-tools, Poetry, and uv would make the install instructions ambiguous.
+- **Consequences.** Installation, tests, and the `dk1` command are documented as `uv` commands. Modelling and frontend dependencies are not installed.
+- **Status.** Accepted
+
+## DEC-017
+
+- **ID.** DEC-017
+- **Date.** 7 December 2026
+- **Decision.** The default source-accounting tolerance is 0.001 MWh. It is configurable. It is not the 1e-6 forecast-reconciliation tolerance. A discrepancy inside the tolerance is stored as calculated and is not replaced with zero.
+- **Evidence.** The Phase 1A audit's largest absolute gap on inspected windows was 0.000229 MWh. The live settlement window for local 26–27 November 2026 closed with absolute gaps no larger than about 9e-13 MWh after omitting the null commercial-self-consumption addend.
+- **Economic/technical rationale.** Published MWh values carry a coarser numerical residue than a forecast coherence identity. Using 1e-6 would flag the audited 0.000229 MWh gap as a broken balance. Using zero as the stored discrepancy would hide that residue.
+- **Consequences.** `DK1_ACCOUNTING_TOLERANCE_MWH` and `dk1 transform --accounting-tolerance` override the default. Status `closed` means every addend was present and the gap is within tolerance. Status `closed_with_omissions` means the same numerical result after null addends were left out. The omission text states that this is not evidence the missing flow was zero.
+- **Status.** Accepted
+
+## DEC-018
+
+- **ID.** DEC-018
+- **Date.** 7 December 2026
+- **Decision.** Each retrieval writes a new raw Parquet snapshot and manifest. Analytical tables keep the latest successfully promoted retrieval for each source key. An incomplete or failed retrieval is not promoted. `dk1 rebuild` reconstructs the analytical tables from complete local snapshots only.
+- **Evidence.** Settlement has no vintage column (DEC-015). The implementation stores `retrieved_at`, the request parameters, the metadata hash, and `lastMetadataUpdate` as returned. `lastMetadataUpdate` is still an unzoned source string.
+- **Economic/technical rationale.** A revised settlement hour must not destroy the earlier download. A pagination failure, a retry-budget stop, or a schema rejection must not be recorded as a complete success and must not replace the current analytical rows.
+- **Consequences.** Raw files live under `data/raw/{dataset}/{batch_id}/`. Manifest status is `complete` or `incomplete`. Rebuild ignores incomplete snapshots. `retrieved_at` is not a publication time and is not written into a forecast availability field.
+- **Status.** Accepted
+
+## DEC-019
+
+- **ID.** DEC-019
+- **Date.** 7 December 2026
+- **Decision.** Separate routine updates from settlement revision refresh. Do not poll discontinued Elspotprices once a requested Danish-local window has been promoted.
+- **Evidence.** Settlement metadata recommends a monthly re-pull of about six months and also describes a 9–15 day publication delay. Elspotprices is discontinued after 30 September 2025. Day-ahead prices and hourly forecasts continue to be published for upcoming delivery days.
+- **Economic/technical rationale.** A 21-day incremental pull picks up the publication delay. It does not satisfy the longer revision horizon. Repeating a finished Elspot download spends rate limit on a series that the source says is no longer updated.
+- **Consequences.** Settlement `--incremental` requests the previous 21 Danish local days and stops at the current local date, exclusive. `--revision-months`, default 6, is settlement-only and is a different window. Day-ahead and forecast routine windows look back 3 local days and extend through the next delivery day. `--refresh-days` is an explicit recent re-download. Elspot `--incremental` and `--refresh-days` make no request. A promoted Elspot window is skipped unless `--force` is set. Historical requests are split into chunks of 7 local days. `limit=0` is rejected.
+- **Status.** Accepted
+
+## DEC-020
+
+- **ID.** DEC-020
+- **Date.** 7 December 2026
+- **Decision.** Keep the DK1 price transition used by the derived hourly series: the final Elspot hour starts at 2025-09-30 21:00 UTC, and the first DayAhead quarter starts at 2025-09-30 22:00 UTC. The hourly value after the transition is the arithmetic mean of the quarters at minutes 00, 15, 30, and 45. It is a time average, not a volume-weighted price.
+- **Evidence.** A bounded Elspot request on 7 December 2026 for Danish-local 30 September 22:00 inclusive to 1 October 02:00 exclusive returned only `HourUTC` 20:00 and 21:00, the latter at 92.540001 EUR/MWh. The later ingest of local 29–30 September promoted 48 hourly rows ending at 2025-09-30 21:00 UTC with that same price. The DayAhead ingest of local 1–2 October promoted 192 quarters beginning at 2025-09-30 22:00 UTC. The first four EUR prices were 102.599998, 92.239998, 86.029999, and 85.389999. Their stored hourly mean is 91.5649985, which equals none of the four quarters. All 96 derived hours in the two windows were complete. Metadata column names and types were unchanged. `lastMetadataUpdate` matched the morning audit.
+- **Economic/technical rationale.** The live window reproduces the audited edge. There is no overlapping DK1 delivery interval and no missing hour between the two series in this window. An incomplete quarter hour must stay missing rather than be interpolated, including when four records exist but their timestamps are duplicated or off the quarter grid.
+- **Consequences.** `price_hour_eur` records the source dataset, native resolution, delivery timestamp, quarter count, and completeness. Native rows stay in `elspot_hour` and `dayahead_quarter`. Negative and zero prices are retained. Hours outside the verified edge are not mixed into the other series.
+- **Status.** Accepted
+
+## DEC-021
+
+- **ID.** DEC-021
+- **Date.** 7 December 2026
+- **Decision.** `ForecastDayAhead` is stored and is rejected as a feature for the 11:00 Europe/Copenhagen D-1 origin. `TimestampUTC` is stored as the issue time of `ForecastCurrent` only. Verified historical availability stays unknown. Quality flags on loss fields do not invalidate generation or prices.
+- **Evidence.** The schedule remains the metadata text, 18:00 Europe/Copenhagen on D-1. The live forecast ingest of local 6–7 December 2026 promoted 144 DK1 rows, three forecast types, with `day_ahead_eligible_11h_d1` false on every row and verified availability null. Solar day-ahead was the stored number 0 on 32 type-hours. Those zeros were kept. The column has no issue timestamp.
+- **Economic/technical rationale.** Writing the 18:00 schedule into a verified-availability column would present a publication plan as a point-in-time fact. Copying `TimestampUTC` onto `ForecastDayAhead` would date the wrong column. A loss anomaly is not evidence that the same hour's generation or price is invalid.
+- **Consequences.** The warehouse keeps the schedule string, a null verified-availability field, and the parsed current-forecast issue time on its own column. `require_pre_gate_feature("ForecastDayAhead")` raises. No prediction model is implemented. Classification labels for the 1 January 2020 solar and commercial change say that the boundary is the observed adjacent-day sample, not a proven start for every hour.
+- **Status.** Accepted
+
+## DEC-022
+
+- **ID.** DEC-022
+- **Date.** 7 December 2026
+- **Decision.** Pagination stops on an empty or short page, a repeated page, a page that makes no progress, a duplicate or conflicting source key, or the maximum-page guard. The response field `total` is not the stop condition. HTTP 429 is never an empty dataset. A `Retry-After` that exceeds the remaining retry budget stops the request.
+- **Evidence.** Phase 1A observed `total` equal to `limit`. On 7 December 2026 a five-row Elspot request with `limit=5` returned `total` 2. The later one-page ingests returned `total` equal to the match count: 48, 192, 48, and 144, each below `limit` 500. Both behaviours occur. The client stopped because the page was short.
+- **Economic/technical rationale.** Treating `total` as the population size would stop early when it only echoes the page, and would also be unnecessary when it happens to equal the match count. A rate-limit body that contains an empty `records` array is not a successful empty extract.
+- **Consequences.** Requests are sequential, with a default two-second gap. Permanent HTTP 4xx responses are not retried. Transient HTTP 5xx responses use bounded exponential backoff with jitter. Incomplete ingestion returns a non-zero exit code and does not promote the batch.
+- **Status.** Accepted
+
+## DEC-023
+
+- **ID.** DEC-023
+- **Date.** 7 December 2026
+- **Decision.** Keep the suspicious-loss flag from local 18 November 2026, and do not treat the afternoon retrieval on 7 December 2026 as a correction of the morning audit. Keep the published numbers. The nighttime solar screen remains an engineering flag, not an Energinet rule.
+- **Evidence.** For local 26–27 November 2026 this retrieval stored `GridLossTransmissionMWh` from 320.392399 to 724.992552 and `GridLossDistributionMWh` from 101.176302 to 154.621735. Gross consumption was 2744.196064 to 3793.127102. No hour had transmission loss above gross consumption. The morning audit, on local 26 November, recorded a transmission range of about 55,363 to 70,799 MWh and a distribution mean of about 90.5 MWh. The two retrievals do not describe the same transmission magnitudes. This warehouse holds only the later retrieval, so the size of the revision is not measured here. `SolarPowerSelfConMWh` at `HourUTC` 2026-11-26 23:00 was 8.339997, matching the audit's local-midnight value of about 8.34 MWh. Three other night hours in the window were 11.253998, 7.668401, and 5.218786. Metadata `dataTo` observed the same day had moved to 2026-11-28T00:00:00 for settlement and 2026-12-08T23:45:00 for day-ahead prices. Column names and types had not changed.
+- **Economic/technical rationale.** The loss columns are still far above the pre-18 November band of roughly 50–130 MWh, and the cause is unresolved. Replacing the flag with a silent acceptance would hide that. Replacing the stored 320–725 MWh values with the morning audit's 50,000 MWh values, or the reverse, would invent a series. The solar night values are large enough to flag and small enough that the cause remains the open estimation question in the audit.
+- **Consequences.** The 48 settlement hours carry field-scoped loss flags. Generation and prices from the same hours stay usable. The original loss and solar numbers are unchanged. The open question of why the loss series broke, and whether a later publication replaces it, stays open. The 2020 classification boundary stays labelled as a sample boundary.
+- **Status.** Accepted
+
+## DEC-024
+
+- **ID.** DEC-024
+- **Date.** 7 December 2026
+- **Decision.** Separate retrieval, pagination, temporal coverage, and analytical promotion. Skip a historical Elspot window only when every required UTC interval is already stored, or when the window requires none. Keep pages already retrieved when a later page fails. Reject incompatible resolution and unit metadata without converting it. Reject the wrong price area, non-finite numbers, misaligned intervals, contradictory timestamps, and duplicate analytical UTC keys. Return exit code 1 from `dk1 validate` and `dk1 rebuild` when a blocking error is present. Track derived-table freshness from the analytical source fingerprint. Write each raw batch once, and do not treat the parquet file and the DuckDB transaction as one atomic commit.
+- **Evidence.** The independent review showed that one hourly Elspot row could mark a requested day complete, and that the previous test expected that skip. Live metadata on 7 December 2026 uses resolution `1 hour (PT1H)` or `15 minutes (PT15M)` and price unit `EUR per MWh`. The Energi Data Service sort guide uses comma-separated columns, ascending unless a column is followed by `desc`. `Forecasts_Hour` has several forecast types on one `HourUTC`. Settlement publication is described as 9–15 days. The day-ahead comment says a call between 13:00 and 14:00 CET is enough for the next delivery day.
+- **Economic/technical rationale.** A day-ahead price and a physical volume are identified by the delivery instant. A missing first or last hour, a 23-hour spring day, or a 25-hour autumn day is a different information set from a day whose endpoints happen to be present. An unpublished settlement day is not an unexpected hole. A unit change from EUR/MWh to EUR/kWh would rescale every price if it were accepted quietly. A contradictory `TimeDK` must not become two prices for one UTC instant. A failed page must not discard the page that succeeded, and it also must not be described as a complete extract.
+- **Consequences.** Required Elspot hours run from local 1999-07-01 through 2025-09-30 21:00 UTC. Settlement days within 15 local days of the as-of date, and future days, are expected unpublished. The next day-ahead day is unpublished before 14:00 Europe/Copenhagen. Forecast completeness is not assessed. Partial coverage promotes structurally valid rows and is not status `complete`. See DEC-025 for the exit code. `derived_lineage` is `missing`, `current`, or `stale`. `require_fresh_analytical` rejects anything except `current`. Raw `observations.parquet` is not replaced. Rebuild applies pending and promoted `complete` or `partial` snapshots and skips `failed`. The 15-day rule can hide a real hole inside the delay and can flag a publication that arrives on day 16. The 14:00 rule is the audited pickup description, not a gate-closure proof. An existing DuckDB file is not migrated by `CREATE TABLE IF NOT EXISTS`.
+
+## DEC-025
+
+- **ID.** DEC-025
+- **Date.** 7 December 2026
+- **Decision.** A response without a `records` array preserves pages already retrieved. Analytical identity uses a parsed timezone-aware UTC instant, so a trailing `Z` is not a second delivery hour. A finished retrieval that is missing required historical intervals returns exit code 5 and still promotes the valid rows with partial status. Publication delays and intervals outside the verified lifetime return exit code 0. Rebuild of a new DuckDB file reconstructs requested coverage windows from raw manifests and does not delete those snapshots. An older warehouse file is refused until it is moved aside.
+- **Evidence.** A second page of valid JSON with no `records` array raised `ResponseShapeError` and dropped the first page. `2024-06-15T00:00:00` and `2024-06-15T00:00:00Z` were accepted as two keys. Partial coverage previously exited 0. A fresh warehouse had no `ingestion_runs` rows, so an entirely missing boundary day inside a partial snapshot was invisible.
+- **Economic/technical rationale.** The first page is a real extract. Two spellings of one UTC instant are one price, not two. A missing required hour is a failed historical extract even when the rows that did arrive are worth keeping. The requested window is part of the provenance of that extract, and it has to survive replacement of the database file.
+- **Consequences.** Exit code 5 means partial required coverage. Exit code 0 still covers validated coverage, expected unavailability, and forecast rows whose completeness is not assessed. `dk1 validate` remains exit code 1 for blocking errors. Rebuild writes mode `rebuild` rows from manifests with coverage `validated`, `partial`, or `expected_unavailable`. The safe procedure for a previous-schema `dk1.duckdb` is to move that file aside, leave `data/raw/` unchanged, and run `dk1 rebuild`.
+- **Status.** Accepted
+
 ## Open items that are not yet decisions
 
 The audit left the following unresolved. They are tracked in section G of `docs/data_source_audit.md`. They are not decisions, because the evidence does not yet support a rule.

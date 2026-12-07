@@ -6,7 +6,9 @@ Units, types, and descriptions come from `GET https://api.energidataservice.dk/m
 
 The four datasets are kept separate. `Elspotprices` and `DayAheadPrices` are not merged into one price schema. `Forecasts_Hour` categories are not merged with settlement categories.
 
-JSON datetimes have no `Z` and no numeric offset. The column name carries the zone. `00:00` is the start of the interval that runs to `00:59` in that zone.
+JSON datetimes have no numeric offset in the audited payloads. The column name carries the zone. A trailing `Z` on a UTC column is the same instant as the same text without it. `00:00` is the start of the interval that runs to `00:59` in that zone.
+
+Metadata validation accepts the unit string Energinet returned and the same unit written with a slash. `EUR per MWh` and `EUR/MWh` are one price unit. `DKK per MWh` and `DKK/MWh` are one price unit. `EUR/kWh` is a different unit. The loader does not scale it, and it does not promote the batch. Resolution text `1 hour (PT1H)` is the same duration as `PT1H`. `15 minutes (PT15M)` is the same duration as `PT15M`. A different duration is rejected.
 
 No source column on these four datasets is a quality flag. Quality flags used by the warehouse are derived and are not listed as source fields.
 
@@ -109,7 +111,7 @@ Discontinued hourly day-ahead spot prices. Primary key: `HourUTC`, `PriceArea`. 
 
 ## 3. DayAheadPrices
 
-Quarter-hour day-ahead prices. Primary key: `TimeUTC`, `TimeDK`, `PriceArea`. Native resolution is 15 minutes. An hourly EUR series is derived and is not a source field.
+Quarter-hour day-ahead prices. Published primary key: `TimeUTC`, `TimeDK`, `PriceArea`. Native resolution is 15 minutes. An hourly EUR series is derived and is not a source field. The analytical table keeps every published column and enforces uniqueness of `TimeUTC` and `PriceArea` only. `TimeDK` remains stored. Two local timestamps for one UTC instant are both kept in the raw snapshot and are not both promoted.
 
 **Historical availability.** Metadata `dataFrom` is `2025-10-01T00:00:00` (Danish local, not UTC). For data before that date the metadata points to `Elspotprices`. Metadata `dataTo` on the morning of 7 December 2026 was `2026-12-07T23:45:00`, matching the latest observed DK1 `TimeDK`. `dataTo` moves as new delivery days are published. Update frequency P1D. The comment says a call between 13:00 and 14:00 CET is enough to pick up the next day. That is after the auction. It is not a pre-gate forecast.
 
