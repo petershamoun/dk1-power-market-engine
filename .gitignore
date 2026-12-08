@@ -44,6 +44,9 @@ wheels/
 /data/warehouse/*
 !/data/warehouse/.gitkeep
 
+# Phase 2A research figures and extracted tables. The scripts regenerate them.
+/research/outputs/
+
 # Local databases
 *.duckdb
 *.duckdb.wal

@@ -6,6 +6,8 @@ Phase 1B loads four Energinet datasets into immutable Parquet snapshots and a lo
 
 Forecasting, reconciliation, price models, scenario simulation, FastAPI, and the React dashboard are not implemented.
 
+Phase 2A is the ex-post research package in `docs/research/`. Seven chapters cover measurement, generation, zone residual demand, renewable capture prices, exchanges, prices, and forecastability. Descriptive tables include 2025 and 2026. `sample_role` is kept for a later chronological experiment. The scripts read the local warehouse after `dk1 transform` and do not fit a model. `research/outputs/` is gitignored.
+
 ## Current status
 
 Implemented:
@@ -86,6 +88,7 @@ Useful environment variables:
 | `DK1_BASE_URL` | API origin. Default `https://api.energidataservice.dk` |
 | `DK1_ACCOUNTING_TOLERANCE_MWH` | Source-accounting tolerance. Default `0.001` |
 | `DK1_PAGE_LIMIT` | Positive page size. `0` is rejected |
+| `DK1_CHUNK_DAYS` | Local days per historical request. Default `7`. Maximum `366` |
 | `DK1_MIN_INTERVAL_SECONDS` | Pause between requests. Default `2` |
 
 ## Storage
