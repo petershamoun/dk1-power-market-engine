@@ -11,6 +11,9 @@ from pathlib import Path
 # ordinary float accumulation across the addends. It is not the 1e-6
 # forecast-reconciliation tolerance.
 DEFAULT_ACCOUNTING_TOLERANCE_MWH = 0.001
+# One Danish local leap-year span. A longer chunk is rejected so a single
+# command cannot silently become an open-ended download.
+MAX_CHUNK_DAYS = 366
 
 DEFAULT_BASE_URL = "https://api.energidataservice.dk"
 PRICE_AREA = "DK1"
@@ -45,8 +48,14 @@ class Settings:
             raise ValueError("page_limit must be positive; limit=0 is not used")
         if self.max_pages <= 0:
             raise ValueError("max_pages must be positive")
-        if self.chunk_days <= 0:
-            raise ValueError("chunk_days must be positive")
+        if not isinstance(self.chunk_days, int) or isinstance(self.chunk_days, bool):
+            raise ValueError("chunk_days must be an integer")
+        if self.chunk_days < 1 or self.chunk_days > MAX_CHUNK_DAYS:
+            raise ValueError(
+                f"chunk_days must be from 1 through {MAX_CHUNK_DAYS}. "
+                "The default 7 is the ordinary request. 92 holds a calendar quarter "
+                "and 366 holds one local year, including a leap year."
+            )
         if self.accounting_tolerance_mwh < 0:
             raise ValueError("accounting_tolerance_mwh must be non-negative")
         if self.max_attempts <= 0:
@@ -71,6 +80,7 @@ class Settings:
         raw_dir = data_dir if data_dir is not None else _env_path("DK1_DATA_DIR")
         tolerance = os.environ.get("DK1_ACCOUNTING_TOLERANCE_MWH")
         page_limit = os.environ.get("DK1_PAGE_LIMIT")
+        chunk_days = os.environ.get("DK1_CHUNK_DAYS")
         interval = os.environ.get("DK1_MIN_INTERVAL_SECONDS")
         kwargs: dict[str, object] = {}
         if raw_dir is not None:
@@ -82,6 +92,8 @@ class Settings:
             kwargs["accounting_tolerance_mwh"] = float(tolerance)
         if page_limit:
             kwargs["page_limit"] = int(page_limit)
+        if chunk_days:
+            kwargs["chunk_days"] = int(chunk_days)
         if interval:
             kwargs["min_interval_seconds"] = float(interval)
         return cls(**kwargs)  # type: ignore[arg-type]

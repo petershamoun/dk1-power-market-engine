@@ -251,13 +251,33 @@ Decisions taken from the Phase 1A Energinet audit of 7 December 2026. Evidence i
 - **Consequences.** Exit code 5 means partial required coverage. Exit code 0 still covers validated coverage, expected unavailability, and forecast rows whose completeness is not assessed. `dk1 validate` remains exit code 1 for blocking errors. Rebuild writes mode `rebuild` rows from manifests with coverage `validated`, `partial`, or `expected_unavailable`. The safe procedure for a previous-schema `dk1.duckdb` is to move that file aside, leave `data/raw/` unchanged, and run `dk1 rebuild`.
 - **Status.** Accepted
 
+## DEC-026
+
+- **ID.** DEC-026
+- **Date.** 7 December 2026
+- **Decision.** Phase 2A uses three ex-post residual-load definitions and does not propose a total domestic generation hierarchy. The preferred price comparison is domestic residual load. Settlement wind, and settlement wind plus the three solar size classes from the observed local 1 January 2020 boundary, are the only supported physical hierarchies. No forecasting model is selected.
+- **Evidence.** The gross-consumption identity in section D of the source audit. On a constructed hour that closes, domestic residual load equals central + local + commercial + hydro + unknown production, including when `ExchangeGB_MWh` is null and omitted. A null Norway, Sweden, Germany or Great Belt exchange leaves that residual undefined. A null wind size class leaves all three residuals undefined. Negative solar self-consumption is retained. The 500 MWh bin width and the 150 EUR/MWh high-price reporting threshold were fixed before the historical sample was described. Reserved 2026 prices are excluded from distributional summaries by the sample-role function.
+- **Economic/technical rationale.** Gross consumption already contains wind, solar, self-consumption and signed exchange. Subtracting wind and solar from it without removing exchange mixes trade into the horizontal axis of a price plot. Removing exchange produces an ex-post production residual, which is the right object to plot against price only if it is labelled as that residual and not as independent demand or as the Nord Pool stack. Hydro stays out of the renewable hierarchy because the overlap with local power is unresolved. Forcing a total-generation summing matrix would manufacture coherence.
+- **Consequences.** Research code lives in `src/dk1_power/research/` and is exercised by deterministic tests. Charts are generated only from the local warehouse. `Forecasts_Hour` is not a pre-gate feature. A price-history and calendar benchmark remains the operational candidate that this warehouse can support. Point-in-time renewable and demand forecast vintages are still required before a genuine D-1 generation or price model can be estimated. The empirical closure of the identity on retrieved hours is reported in `docs/research/` and is not a claim for untested years.
+- **Status.** Accepted
+
+## DEC-027
+
+- **ID.** DEC-027
+- **Date.** 8 December 2026
+- **Decision.** Descriptive Phase 2A research includes every DK1 observation from local 1 January 2020 through the latest stored delivery timestamp, including 2025 and 2026. The primary residual-demand measure is zone residual demand: grid consumption minus offshore wind, onshore wind and the solar size classes. Realised exchange is not subtracted from that measure. The previous domestic residual is retained as a domestic production residual. 2026 keeps the chronological role `examined` and is not described as an untouched holdout.
+- **Evidence.** The user completed historical ingestion locally. The preliminary January–June 2020 price notes were a partial-download description. Commercial self-consumption ends at 2026-09-01 00:00 UTC in the Phase 1 quality rule, so a single grid-consumption series cannot be carried through that break without imputing a null. The published gross-consumption identity still implies that removing signed exchange from grid consumption recovers reported domestic generation when the same null addends are omitted.
+- **Economic/technical rationale.** A residual used as a price covariate should leave trade inside the zone, because realised imports are an outcome of the same clearing. Subtracting them reproduces domestic generation and presents that generation as if it were residual demand. Grid consumption and gross consumption are different accounting boundaries. Splicing them at the self-consumption break would invent a continuous load series. Capture rates use one reference price on the same eligible hours as the generation weights. A rate is withheld when that reference is near zero or negative because division by a small or negative baseload price is not a value factor.
+- **Consequences.** `price_distribution_permitted` includes `examined`. Zone residual demand is `rl_zone_mwh`. The gross-based residual is separate. Partial-year energy is not annualised. The eleven-node renewable hierarchy is the supported generation tree and is not total domestic generation. Forecast coherence stays at 1e-6 and source accounting stays at 0.001 MWh. No forecasting model is selected. DEC-026 remains the record of the earlier preference for the domestic residual on the partial sample. That preference is superseded for the descriptive price comparison.
+- **Status.** Accepted
+
 ## Open items that are not yet decisions
 
 The audit left the following unresolved. They are tracked in section G of `docs/data_source_audit.md`. They are not decisions, because the evidence does not yet support a rule.
 
 - The MWh overlap between commercial self-consumption and solar self-consumption.
 - The dates and MWh of hydro still inside `LocalPowerMWh`.
-- The first non-null hour of `ExchangeGB_MWh`.
+- The first non-null hour of `ExchangeGB_MWh`. The completed local warehouse places that hour in November 2023. The research tables report the timestamp they see. It is an availability boundary in the stored history, not a commissioning date, and it has not been matched to a system-operator notice here.
 - The construction of `SpotPriceDKK` before 1 February 2025.
 - Whether every price area shares the DK1 price-join edge.
 - Whether SE3 and SE4 are present in `DayAheadPrices`.

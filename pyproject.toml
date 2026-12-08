@@ -22,6 +22,12 @@ dev = [
     "pytest>=8.3,<9",
     "ruff>=0.8,<1",
 ]
+# Matplotlib is used only by the Phase 2A research charts. The ingestion
+# package does not import it. Publication figures need labelled axes, units,
+# and a non-interactive backend; matplotlib is the standard library for that.
+research = [
+    "matplotlib>=3.9,<4",
+]
 
 [project.scripts]
 dk1 = "dk1_power.data.cli:main"
@@ -40,7 +46,7 @@ markers = [
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-src = ["src", "tests"]
+src = ["src", "tests", "research"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "W"]

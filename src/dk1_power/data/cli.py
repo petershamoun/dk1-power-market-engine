@@ -12,6 +12,7 @@ import json
 import logging
 import sys
 from collections import Counter
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -112,6 +113,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help="Download Elspotprices again even when the window was already validated.",
+    )
+    ingest.add_argument(
+        "--chunk-days",
+        type=int,
+        default=None,
+        help=(
+            "Danish local days requested together inside this command. "
+            "Default 7, or DK1_CHUNK_DAYS when that is set. "
+            "Maximum 366, one local year including a leap day. "
+            "Use 92 for a calendar quarter and 366 for a year, and keep the "
+            "command window no longer than that chunk. DK1_PAGE_LIMIT must cover "
+            "the rows in one chunk or the client pages with the same safeguards."
+        ),
     )
     ingest.set_defaults(func=cmd_ingest)
 
@@ -349,29 +363,15 @@ def _ingest_mode(args: argparse.Namespace) -> tuple[str, str | None]:
 
 def _settings(args: argparse.Namespace, tolerance: float | None = None) -> Settings:
     settings = Settings.from_env(data_dir=args.data_dir)
-    if tolerance is None:
+    updates: dict[str, object] = {}
+    chunk_days = getattr(args, "chunk_days", None)
+    if chunk_days is not None:
+        updates["chunk_days"] = chunk_days
+    if tolerance is not None:
+        updates["accounting_tolerance_mwh"] = tolerance
+    if not updates:
         return settings
-    return Settings(
-        base_url=settings.base_url,
-        data_dir=settings.data_dir,
-        price_area=settings.price_area,
-        page_limit=settings.page_limit,
-        max_pages=settings.max_pages,
-        chunk_days=settings.chunk_days,
-        min_interval_seconds=settings.min_interval_seconds,
-        connect_timeout_seconds=settings.connect_timeout_seconds,
-        read_timeout_seconds=settings.read_timeout_seconds,
-        max_attempts=settings.max_attempts,
-        max_retry_seconds=settings.max_retry_seconds,
-        backoff_base_seconds=settings.backoff_base_seconds,
-        backoff_max_seconds=settings.backoff_max_seconds,
-        backoff_jitter_ratio=settings.backoff_jitter_ratio,
-        accounting_tolerance_mwh=tolerance,
-        settlement_incremental_days=settings.settlement_incremental_days,
-        price_incremental_days=settings.price_incremental_days,
-        forecast_incremental_days=settings.forecast_incremental_days,
-        revision_months=settings.revision_months,
-    )
+    return replace(settings, **updates)
 
 
 def _parse_date(value: str) -> date:
