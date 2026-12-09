@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dk1-power"
 version = "0.1.0"
-description = "DK1 electricity-market data foundation: Energinet ingestion and a local DuckDB warehouse."
+description = "DK1 electricity-market research: local warehouse and point-in-time price-history forecasts."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

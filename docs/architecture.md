@@ -176,4 +176,8 @@ Forecast rows store:
 
 ## What this phase does not do
 
-No forecast model is trained. No summing matrix is built. No price quantile model runs. No scenario is simulated. No web API or interface is served. No external database is required.
+No forecast model is trained in Phase 1B. No summing matrix is built. No scenario is simulated. No web API or interface is served. No external database is required.
+
+## Phase 2B forecasting
+
+Phase 2B adds a point-in-time price-history engine in `src/dk1_power/forecasting/`. It reads `price_hour_eur` and does not change the Phase 2A accounting formulas. The origin, availability tracks, benchmarks, and Windows command are in `docs/forecasting.md`. Reconciliation, weather acquisition, physical forecast estimation, FastAPI, and the dashboard remain unimplemented.
