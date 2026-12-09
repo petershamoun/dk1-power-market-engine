@@ -4,7 +4,7 @@ Local data foundation for the Western Danish electricity market (DK1).
 
 Phase 1B loads four Energinet datasets into immutable Parquet snapshots and a local DuckDB warehouse. It harmonises hourly EUR prices across the September 2025 market-time-unit change and checks the published gross-consumption balance.
 
-Forecasting, reconciliation, price models, scenario simulation, FastAPI, and the React dashboard are not implemented.
+Phase 2B fits chronological price-history benchmarks from the local hourly EUR warehouse. Reconciliation, weather acquisition, physical generation forecasts, scenario simulation, FastAPI, and the React dashboard are not implemented. The forecast origin, availability rules, and the Windows command are in `docs/forecasting.md`.
 
 Phase 2A is the ex-post research package in `docs/research/`. Seven chapters cover measurement, generation, zone residual demand, renewable capture prices, exchanges, prices, and forecastability. Descriptive tables include 2025 and 2026. `sample_role` is kept for a later chronological experiment. The scripts read the local warehouse after `dk1 transform` and do not fit a model. `research/outputs/` is gitignored.
 

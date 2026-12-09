@@ -271,6 +271,16 @@ Decisions taken from the Phase 1A Energinet audit of 7 December 2026. Evidence i
 - **Consequences.** `price_distribution_permitted` includes `examined`. Zone residual demand is `rl_zone_mwh`. The gross-based residual is separate. Partial-year energy is not annualised. The eleven-node renewable hierarchy is the supported generation tree and is not total domestic generation. Forecast coherence stays at 1e-6 and source accounting stays at 0.001 MWh. No forecasting model is selected. DEC-026 remains the record of the earlier preference for the domestic residual on the partial sample. That preference is superseded for the descriptive price comparison.
 - **Status.** Accepted
 
+## DEC-028
+
+- **ID.** DEC-028
+- **Date.** 8 December 2026
+- **Decision.** The provisional day-ahead research origin is 11:00 Europe/Copenhagen on D-1. Ordinary gate closure is stored as noon Europe/Copenhagen on that same civil day, including daylight saving. Both instants are stored in UTC. Historical DK1 auction prices enter the reconstructed track at 18:00 Europe/Copenhagen on D-1. That clock is not a verified publication timestamp. The verified track stays empty for these prices. 2025 and 2026 are retrospective evaluation windows, not untouched outcomes. No minimum training span of three years is imposed.
+- **Evidence.** The user locked the origin and the local-noon gate after review of the Phase 2B architecture note. The warehouse stores hourly EUR prices and a retrieval time. It does not store the original auction publication time. Energinet's documented day-ahead pickup window is 13:00–14:00 CET, which is before 18:00 Europe/Copenhagen in both standard time and daylight time. Phase 2A already described 2025 and 2026, so those years cannot be an untouched holdout. Settlement has no vintage in this warehouse.
+- **Economic/technical rationale.** A delivery timestamp is not the time a day-ahead price became known. Using the retrieval time would date every historical auction to the download. 18:00 local on D-1 is after gate closure in both seasons, so it does not admit the target day's auction at an 11:00 origin, and it does not pretend to be the exchange's timestamp. A fixed 24-hour UTC lag on the last hour of a 25-hour day lands on the target delivery date and is rejected. Training labels use the same reconstructed clock and are eligible only once that clock has passed. A short verified history, when one exists, is usable. Reconstructed settlement training, if used later, needs the separate D+16 08:30 Europe/Copenhagen embargo and a revision-risk disclosure. It is not promoted to the verified track.
+- **Consequences.** `src/dk1_power/forecasting/` implements the origin, the as-of contract, price-history features, walk-forward P0/P1/P2 benchmarks, evaluation, and a physical forecast record that does not reconcile. Phase 2A formulas are unchanged. `sample_role` is unchanged. Benchmark scores from a fixture are marked as not DK1 findings. The command and limitations are in `docs/forecasting.md`.
+- **Status.** Accepted
+
 ## Open items that are not yet decisions
 
 The audit left the following unresolved. They are tracked in section G of `docs/data_source_audit.md`. They are not decisions, because the evidence does not yet support a rule.
