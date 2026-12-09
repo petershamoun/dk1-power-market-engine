@@ -44,6 +44,10 @@ wheels/
 /data/warehouse/*
 !/data/warehouse/.gitkeep
 
+# Regional GFS snapshots. Separate from the Energinet warehouse.
+/data/weather/*
+!/data/weather/.gitkeep
+
 # Phase 2A research figures and extracted tables. The scripts regenerate them.
 /research/outputs/
 
