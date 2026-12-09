@@ -180,4 +180,4 @@ No forecast model is trained in Phase 1B. No summing matrix is built. No scenari
 
 ## Phase 2B forecasting
 
-Phase 2B adds a point-in-time price-history engine in `src/dk1_power/forecasting/`. It reads `price_hour_eur` and does not change the Phase 2A accounting formulas. The origin, availability tracks, benchmarks, and Windows command are in `docs/forecasting.md`. Reconciliation, weather acquisition, physical forecast estimation, FastAPI, and the dashboard remain unimplemented.
+Phase 2B adds a point-in-time price-history engine in `src/dk1_power/forecasting/`. It reads `price_hour_eur` and does not change the Phase 2A accounting formulas. The origin, availability tracks, benchmarks, and Windows command are in `docs/forecasting.md`. Regional GFS acquisition lives in `src/dk1_power/weather_data/` and writes `data/weather/`, not `data/warehouse/dk1.duckdb`. The availability rule and the Windows commands are in `docs/weather_acquisition.md`. Reconciliation, physical forecast estimation, FastAPI, and the dashboard remain unimplemented.

@@ -116,4 +116,4 @@ git diff --check
 
 ## Not in this milestone
 
-Weather, physical generation forecasts, hierarchical reconciliation, LEAR, quantile regression, LightGBM, scenarios, FastAPI and the dashboard are not implemented. No original auction publication timestamp has been verified. No settlement vintage has been verified. A run on the local warehouse is an ex-post chronological experiment under the reconstructed auction clock, not a verified point-in-time backtest.
+Regional GFS acquisition is documented in `docs/weather_acquisition.md`. Physical generation forecasts, hierarchical reconciliation, LEAR, quantile regression, LightGBM, scenarios, FastAPI and the dashboard are not implemented. No original auction publication timestamp has been verified. No settlement vintage has been verified. A run on the local warehouse is an ex-post chronological experiment under the reconstructed auction clock, not a verified point-in-time backtest. The weather archive uses its own reconstructed clock and does not supply a verified publication time.
