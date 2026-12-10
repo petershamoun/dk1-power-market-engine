@@ -1,6 +1,6 @@
 # Architecture
 
-Phase 1B data path for the DK1 Power Market Engine. This document describes the code that exists. It does not describe a forecaster, an HTTP service, or a dashboard.
+Phase 1B data path for the DK1 Power Market Engine. This document describes ingestion and the local warehouse. Day-ahead price-history benchmarks are in `docs/forecasting.md`. Day-ahead renewable and consumption forecasts are in `docs/physical_forecasting.md`. This file does not describe an HTTP service or a dashboard.
 
 ## Data flow
 
