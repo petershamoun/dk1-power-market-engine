@@ -6,6 +6,8 @@ Phase 1B loads four Energinet datasets into immutable Parquet snapshots and a lo
 
 Phase 2B fits chronological price-history benchmarks from the local hourly EUR warehouse. Regional NOAA GFS forecasts are acquired separately by `python -m dk1_power.weather_data`, into `data/weather/` rather than the Energinet warehouse. The rules and the Windows commands are in `docs/weather_acquisition.md`. Physical generation forecasts, reconciliation, scenario simulation, FastAPI, and the React dashboard are not implemented. The price-forecast origin and the Windows benchmark command are in `docs/forecasting.md`.
 
+Phase 2C-M describes neighbouring day-ahead prices and builds point-in-time cross-market features. The commands and the nested information sets are in `docs/cross_market.md`. That package does not fit LEAR, ridge, elastic net or gradient boosting.
+
 Phase 2A is the ex-post research package in `docs/research/`. Seven chapters cover measurement, generation, zone residual demand, renewable capture prices, exchanges, prices, and forecastability. Descriptive tables include 2025 and 2026. `sample_role` is kept for a later chronological experiment. The scripts read the local warehouse after `dk1 transform` and do not fit a model. `research/outputs/` is gitignored.
 
 ## Current status
@@ -21,7 +23,7 @@ Implemented:
 - Derived hourly EUR prices and settlement accounting diagnostics.
 - A command-line interface that can rebuild the warehouse without a network connection.
 
-The default price area is DK1. Other areas are out of scope.
+The default Energinet ingestion area is DK1. Neighbouring day-ahead prices for DK2, DE, NO2, SE3 and SE4 are stored separately by `market_data`.
 
 ## Installation
 
