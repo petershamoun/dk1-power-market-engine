@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -81,12 +82,15 @@ def select_ridge_alpha(
     selection_end: date = PSEUDO_OOS_START,
     window: str = "expanding",
     rolling_days: int | None = None,
+    progress: Callable[[str], None] | None = None,
 ) -> dict[str, object]:
     """Choose the ridge penalty on the selection window only."""
 
     history = selection_history(frame, selection_end)
     grid: list[dict[str, object]] = []
     for alpha in alphas:
+        if progress is not None:
+            progress(f"selection: P2 ridge alpha {alpha:g}")
         predictions = walk_forward(
             history,
             lambda alpha=alpha: RidgeAutoregression(alpha),

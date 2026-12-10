@@ -7,6 +7,7 @@ experimental cap. The full history is not requested.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +17,13 @@ import pytest
 from dk1_power.weather_data.cli import main
 from dk1_power.weather_data.store import WeatherLayout, read_index, read_snapshot
 
-pytestmark = pytest.mark.live
+pytestmark = [
+    pytest.mark.live,
+    pytest.mark.skipif(
+        sys.platform != "linux",
+        reason="reads /proc/net/dev to measure the transfer and runs on Linux",
+    ),
+]
 
 REPORT = Path("/tmp/dk1-weather-smoke-report.json")
 

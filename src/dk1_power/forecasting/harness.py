@@ -2,8 +2,9 @@
 
 An expanding window is the default. A rolling window is optional and uses
 whatever eligible history exists: a short verified sample is not rejected for
-being shorter than three years. Refits occur on the first origin of each ISO
-week. Random splits are not implemented.
+being shorter than three years. The default refit is the first origin of each
+ISO week. Daily refit is available for models whose specification says so.
+Random splits are not implemented.
 """
 
 from __future__ import annotations
@@ -60,65 +61,181 @@ def walk_forward(
     window: str = "expanding",
     rolling_days: int | None = None,
     history_start: date = date(2020, 1, 1),
+    refit: str = "weekly",
+    predict_delivery_start: date | None = None,
+    progress: Callable[[str], None] | None = None,
+    progress_label: str = "walk-forward",
 ) -> pd.DataFrame:
-    """Issue one forecast per row, refitting weekly on eligible labels only."""
+    """Issue one forecast per row, refitting on eligible labels only.
 
+    ``refit="weekly"`` is the Phase 2B schedule. ``refit="daily"`` refits at
+    every origin. P0, P1 and P2 keep the weekly default. A daily continuation
+    may start at ``predict_delivery_start``; earlier origins are not refit.
+    """
+
+    def fit_one(batch: TrainingBatch) -> list[PriceHistoryModel]:
+        model = factory()
+        model.fit(batch)
+        return [model]
+
+    frames = walk_forward_shared(
+        frame,
+        fit_one,
+        n_models=1,
+        window=window,
+        rolling_days=rolling_days,
+        history_start=history_start,
+        refit=refit,
+        predict_delivery_start=predict_delivery_start,
+        progress=progress,
+        progress_label=progress_label,
+    )
+    return frames[0]
+
+
+def walk_forward_shared(
+    frame: pd.DataFrame,
+    fit_models: Callable[[TrainingBatch], list[PriceHistoryModel]],
+    *,
+    n_models: int,
+    window: str = "expanding",
+    rolling_days: int | None = None,
+    history_start: date = date(2020, 1, 1),
+    refit: str = "weekly",
+    predict_delivery_start: date | None = None,
+    progress: Callable[[str], None] | None = None,
+    progress_label: str = "walk-forward",
+) -> list[pd.DataFrame]:
+    """Refit once per origin and predict with every model returned by ``fit_models``.
+
+    The models share that origin's training batch. Daily refits remain separate
+    estimations; this only avoids rebuilding the same batch for each specification
+    that uses it. ``predict_delivery_start`` is valid for daily refits, whose
+    estimates do not depend on the previous origin's coefficients.
+    """
+
+    if refit not in {"weekly", "daily"}:
+        raise ValueError("refit must be weekly or daily")
+    if predict_delivery_start is not None and refit != "daily":
+        raise ValueError("predict_delivery_start requires a daily refit")
+    if n_models < 1:
+        raise ValueError("n_models must be positive")
     if frame.empty:
-        return pd.DataFrame()
+        return [pd.DataFrame() for _ in range(n_models)]
     ordered = frame.sort_values(["origin_at_utc", "delivery_time_utc"]).reset_index(drop=True)
-    issued: list[pd.DataFrame] = []
-    fitted: PriceHistoryModel | None = None
+    clocks = _clock_index(ordered)
+    issued: list[list[pd.DataFrame]] = [[] for _ in range(n_models)]
+    fitted: list[PriceHistoryModel] | None = None
     fitted_week: tuple[int, int] | None = None
-    training_count = 0
-    training_latest: datetime | None = None
     refit_origin: datetime | None = None
-    for origin_value, rows in ordered.groupby("origin_at_utc", sort=True):
+    groups = list(ordered.groupby("origin_at_utc", sort=True))
+    total = len(groups)
+    for done, (origin_value, rows) in enumerate(groups, start=1):
         origin = as_utc(pd.Timestamp(origin_value).to_pydatetime())
+        positions = rows.index.to_numpy()
+        latest_delivery = int(clocks.ordinals[positions].max())
+        if predict_delivery_start is not None and latest_delivery < predict_delivery_start.toordinal():
+            continue
         decision_day = wall_time_in_copenhagen(origin).date()
         week = decision_day.isocalendar()
         week_key = (int(week.year), int(week.week))
-        if fitted is None or week_key != fitted_week:
-            model = factory()
-            training = eligible_training_rows(
-                ordered,
-                refit_origin_at_utc=origin,
-                window=window,
-                rolling_days=rolling_days,
-                history_start=history_start,
-            )
-            model.fit(
+        if progress is not None and (done == 1 or done == total or done % 14 == 0):
+            progress(f"{progress_label}: origin {decision_day.isoformat()} ({done}/{total})")
+        if fitted is None or refit == "daily" or week_key != fitted_week:
+            training = ordered.iloc[_training_positions(clocks, origin, window, rolling_days, history_start)]
+            fitted = fit_models(
                 TrainingBatch(
                     features=training,
                     refit_origin_at_utc=origin,
                     label_availability_cutoff_utc=origin,
                 )
             )
-            fitted = model
+            if len(fitted) != n_models:
+                raise ValueError("fit_models returned a different number of models than n_models")
             fitted_week = week_key
-            training_count = _training_count(model)
-            training_latest = _training_latest(model)
             refit_origin = origin
         assert fitted is not None
         features = rows.drop(columns=[column for column in TARGET_COLUMNS if column in rows.columns])
-        prediction = fitted.predict(features)
-        issued.append(
-            _assemble(
-                rows,
-                prediction_point=prediction.point,
-                quantiles=prediction.quantiles,
-                model_id=prediction.model_id,
-                model_version=prediction.model_version,
-                produces_distribution=prediction.produces_distribution,
-                training_count=training_count,
-                training_latest=training_latest,
-                refit_origin=refit_origin,
-                feature_names=prediction.feature_names,
-                detail=prediction.detail,
+        for slot, model in enumerate(fitted):
+            prediction = model.predict(features)
+            issued[slot].append(
+                _assemble(
+                    rows,
+                    prediction_point=prediction.point,
+                    quantiles=prediction.quantiles,
+                    model_id=prediction.model_id,
+                    model_version=prediction.model_version,
+                    produces_distribution=prediction.produces_distribution,
+                    training_count=_training_count(model),
+                    training_latest=_training_latest(model),
+                    refit_origin=refit_origin,
+                    feature_names=prediction.feature_names,
+                    detail=prediction.detail,
+                )
             )
-        )
-    if not issued:
+    return [_concat(parts) for parts in issued]
+
+
+class _ClockIndex:
+    def __init__(
+        self,
+        label_ok: np.ndarray,
+        label_ns: np.ndarray,
+        target_ok: np.ndarray,
+        ordinals: np.ndarray,
+        delivery_ns: np.ndarray,
+    ) -> None:
+        self.label_ok = label_ok
+        self.label_ns = label_ns
+        self.target_ok = target_ok
+        self.ordinals = ordinals
+        self.delivery_ns = delivery_ns
+
+
+def _clock_index(ordered: pd.DataFrame) -> _ClockIndex:
+    label = pd.to_datetime(ordered["label_available_at_utc"], utc=True)
+    label_ok = label.notna().to_numpy()
+    label_ns = label.astype("int64").to_numpy(copy=True)
+    label_ns[~label_ok] = np.iinfo(np.int64).max
+    target = pd.to_numeric(ordered["target_price_eur"], errors="coerce")
+    ordinals = np.array([_ordinal(value) for value in ordered["delivery_local_date"].tolist()], dtype=np.int64)
+    delivery_ns = pd.to_datetime(ordered["delivery_time_utc"], utc=True).astype("int64").to_numpy()
+    return _ClockIndex(label_ok, label_ns, target.notna().to_numpy(), ordinals, delivery_ns)
+
+
+def _ordinal(value: object) -> int:
+    if isinstance(value, date):
+        return value.toordinal()
+    return pd.Timestamp(value).date().toordinal()
+
+
+def _training_positions(
+    clocks: _ClockIndex,
+    origin: datetime,
+    window: str,
+    rolling_days: int | None,
+    history_start: date,
+) -> np.ndarray:
+    """Positions matching ``eligible_training_rows`` for this ordered frame."""
+
+    if window not in {"expanding", "rolling"}:
+        raise ValueError("window must be expanding or rolling")
+    if window == "rolling" and (rolling_days is None or rolling_days < 1):
+        raise ValueError("rolling_days must be a positive integer for a rolling window")
+    origin_ns = pd.Timestamp(origin).value
+    mask = clocks.label_ok & clocks.target_ok & (clocks.label_ns <= origin_ns)
+    mask &= clocks.ordinals >= history_start.toordinal()
+    if window == "rolling":
+        assert rolling_days is not None
+        earliest = pd.Timestamp(as_utc(origin) - timedelta(days=rolling_days)).value
+        mask &= clocks.delivery_ns >= earliest
+    return np.flatnonzero(mask)
+
+
+def _concat(parts: list[pd.DataFrame]) -> pd.DataFrame:
+    if not parts:
         return pd.DataFrame()
-    return pd.concat(issued, ignore_index=True)
+    return pd.concat(parts, ignore_index=True)
 
 
 def _assemble(
